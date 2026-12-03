@@ -1,3 +1,4 @@
+
 #!/bin/bash
 # ==============================================================================
 # SISTEMA BIOMÉTRICO INSTITUCIONAL - CONTROL DE ACCESO (Taller de Investigación II)

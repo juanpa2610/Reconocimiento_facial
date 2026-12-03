@@ -9,6 +9,7 @@ __pycache__/
 # Base de datos SQLite local
 *.db
 *.sqlite3
+*.db.bak
 
 # Logs y archivos temporales
 *.log
