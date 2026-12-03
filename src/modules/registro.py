@@ -93,13 +93,14 @@ def registrar_estudiante_en_vivo(
     cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
 
     captured_vector = None
+    captured_vectors = []
     alerta_biometrica = None
     rostro_ya_existente = False
     estudiante_coincidente = None
 
     print("[+] Cámara iniciada correctamente.")
     print("[*] PASO 1: Pida al alumno que se coloque frente a la cámara.")
-    print("    - Cuando la malla facial o recuadro esté VERDE, presione [ESPACIO] para escanear.")
+    print("    - Capture hasta 5 ángulos/expresiones válidos con [ESPACIO]; [S] termina antes de tiempo.")
     print("    - Para salir presione [Q].\n")
 
     face_mesh = None
@@ -147,7 +148,7 @@ def registrar_estudiante_en_vivo(
             if alerta_biometrica:
                 status_msg = "ALERTA: ESTE ROSTRO YA ESTA REGISTRADO"
             elif mesh_detected:
-                status_msg = "Rostro Enfocado - Presione [ESPACIO] para verificar"
+                status_msg = f"Capturas: {len(captured_vectors)}/5 | ESPACIO captura | S finalizar"
             else:
                 status_msg = "Buscando rostro... Enfoquese al centro"
 
@@ -165,12 +166,22 @@ def registrar_estudiante_en_vivo(
                 print("[*] Operación cancelada por el usuario.")
                 break
 
+            if key in (ord('s'), ord('S')) and captured_vectors:
+                captured_vector = np.asarray(captured_vectors, dtype=np.float64)
+                print(f"[+] Se usarán {len(captured_vectors)} capturas de calidad.")
+                break
+
             if (key == 32 or key == 13) and mesh_detected:
                 print("\n[*] Extrayendo vector biométrico del rostro...")
                 boxes = encoder.detect_face_locations_scaled(rgb_frame, max(config.DETECTION_WIDTH, 640))
 
                 if len(boxes) != 1:
                     print("[-] Error: Debe haber exactamente un solo rostro en el encuadre.")
+                    continue
+
+                quality_ok, quality_message = encoder.assess_capture_quality(rgb_frame, boxes[0])
+                if not quality_ok:
+                    print(f"[-] Calidad insuficiente: {quality_message}")
                     continue
 
                 encodings = encoder.extract_encodings(rgb_frame, boxes)
@@ -208,10 +219,20 @@ def registrar_estudiante_en_vivo(
                     cv2.waitKey(3000)
                     break
 
-                # Rostro NUEVO y legítimo
-                captured_vector = candidato_vector
-                print("\n[✓] VERIFICACIÓN BIOMÉTRICA SUPERADA: Rostro NUEVO (No registrado previamente).")
-                break
+                # Rechazar duplicados también contra las capturas reunidas en esta sesión.
+                if captured_vectors:
+                    distancia_misma_persona = min(float(np.linalg.norm(v - candidato_vector)) for v in captured_vectors)
+                    if distancia_misma_persona > 0.70:
+                        print("[-] El rostro parece distinto al de las capturas previas. Confirme la identidad y vuelva a intentar.")
+                        continue
+                    if distancia_misma_persona <= 0.30:
+                        print("[-] Esta captura es demasiado similar a una ya tomada. Cambie ligeramente el ángulo o la expresión.")
+                        continue
+                captured_vectors.append(candidato_vector)
+                print(f"[✓] Captura {len(captured_vectors)}/5 aceptada. Cambie ligeramente el ángulo o expresión.")
+                if len(captured_vectors) >= 5:
+                    captured_vector = np.asarray(captured_vectors, dtype=np.float64)
+                    break
 
     finally:
         if face_mesh:
@@ -226,6 +247,8 @@ def registrar_estudiante_en_vivo(
         print(f"[*] El estudiante ya cuenta con acceso bajo la matrícula {estudiante_coincidente.matricula}.")
         return False
 
+    if captured_vector is None and captured_vectors:
+        captured_vector = np.asarray(captured_vectors, dtype=np.float64)
     if captured_vector is None:
         return False
 
