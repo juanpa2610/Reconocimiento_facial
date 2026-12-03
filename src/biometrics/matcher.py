@@ -72,11 +72,13 @@ class FaceMatcher:
         self._cached_students = list(known_students) if known_students else []
         if self._cached_students:
             self._cached_matrix = np.array(
-                [est.embedding for est in self._cached_students],
+                [v for est in self._cached_students for v in (est.embeddings or [est.embedding])],
                 dtype=np.float64
             )
+            self._cached_student_indices = [i for i, est in enumerate(self._cached_students) for _ in (est.embeddings or [est.embedding])]
         else:
             self._cached_matrix = np.empty((0, config.VECTOR_DIMENSION), dtype=np.float64)
+            self._cached_student_indices = []
 
     def match_candidate(self, candidate_embedding: np.ndarray) -> MatchResult:
         """
@@ -120,7 +122,7 @@ class FaceMatcher:
 
         min_idx = int(np.argmin(distances))
         best_distance = float(distances[min_idx])
-        best_student = self._cached_students[min_idx]
+        best_student = self._cached_students[self._cached_student_indices[min_idx]]
 
         reconocido = best_distance <= self.threshold
         confianza = self.calculate_confidence(best_distance)

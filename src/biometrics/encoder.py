@@ -75,6 +75,36 @@ class FaceEncoder:
         encodings = face_recognition.face_encodings(frame_rgb, known_face_locations=locations)
         return [np.array(enc, dtype=np.float64) for enc in encodings]
 
+    @staticmethod
+    def assess_capture_quality(
+        frame_rgb: np.ndarray,
+        box: Tuple[int, int, int, int],
+        min_face_width: int = 100,
+        min_brightness: float = 45.0,
+        max_brightness: float = 220.0,
+        min_sharpness: float = 25.0,
+    ) -> Tuple[bool, str]:
+        """Reject captures that are too small, dark, overexposed, or blurry."""
+        top, right, bottom, left = (int(v) for v in box)
+        h, w = frame_rgb.shape[:2]
+        top, bottom = max(0, top), min(h, bottom)
+        left, right = max(0, left), min(w, right)
+        face = frame_rgb[top:bottom, left:right]
+        if face.size == 0:
+            return False, "No se pudo medir el rostro; vuelva a encuadrarse."
+        if face.shape[1] < min_face_width or face.shape[0] < min_face_width:
+            return False, "Acérquese un poco más a la cámara para que el rostro se vea completo."
+        gray = cv2.cvtColor(face, cv2.COLOR_RGB2GRAY)
+        brightness = float(np.mean(gray))
+        if brightness < min_brightness:
+            return False, "Hay poca luz. Ilumine el rostro de frente y vuelva a intentar."
+        if brightness > max_brightness:
+            return False, "La imagen está sobreexpuesta. Reduzca la luz directa y vuelva a intentar."
+        sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        if sharpness < min_sharpness:
+            return False, "El rostro se ve desenfocado. Manténgase quieto y limpie el lente."
+        return True, "Calidad de captura adecuada."
+
     def extract_single_face_encoding(self, frame_bgr: np.ndarray) -> Tuple[Optional[np.ndarray], Optional[Tuple[int, int, int, int]], str]:
         """
         Procesa un fotograma para el proceso de REGISTRO.
@@ -92,6 +122,9 @@ class FaceEncoder:
 
         # Exactamente 1 rostro detectado
         box = locations[0]
+        quality_ok, quality_message = self.assess_capture_quality(rgb_frame, box)
+        if not quality_ok:
+            return None, box, quality_message
         encodings = face_recognition.face_encodings(rgb_frame, known_face_locations=[box])
 
         if not encodings or len(encodings) == 0:
