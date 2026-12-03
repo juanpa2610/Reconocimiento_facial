@@ -62,9 +62,15 @@ class Visualizer:
 
     @staticmethod
     def draw_face_mesh(frame: np.ndarray, face_landmarks: Any):
-        """Renderiza los 468 puntos de la malla facial (MediaPipe Face Mesh)."""
+        """Renderiza los 468 puntos de la malla facial (MediaPipe Face Mesh) con trazo reforzado."""
         if not MEDIAPIPE_AVAILABLE or face_landmarks is None:
             return
+
+        h, w = frame.shape[:2]
+        thick = max(2, int(round(w / 400)))
+        rad = max(2, int(round(w / 300)))
+        custom_spec = mp_drawing.DrawingSpec(color=(40, 255, 120), thickness=thick, circle_radius=rad)
+        custom_contour_spec = mp_drawing.DrawingSpec(color=(0, 225, 255), thickness=thick + 1, circle_radius=rad + 1)
 
         # Dibujar teselación de la superficie facial
         mp_drawing.draw_landmarks(
@@ -72,7 +78,7 @@ class Visualizer:
             landmark_list=face_landmarks,
             connections=mp_face_mesh.FACEMESH_TESSELATION,
             landmark_drawing_spec=None,
-            connection_drawing_spec=mp_drawing_styles.get_default_face_mesh_tesselation_style()
+            connection_drawing_spec=custom_spec
         )
         # Dibujar contornos destacados (ojos, labios, cejas, óvalo facial)
         mp_drawing.draw_landmarks(
@@ -80,28 +86,33 @@ class Visualizer:
             landmark_list=face_landmarks,
             connections=mp_face_mesh.FACEMESH_CONTOURS,
             landmark_drawing_spec=None,
-            connection_drawing_spec=mp_drawing_styles.get_default_face_mesh_contours_style()
+            connection_drawing_spec=custom_contour_spec
         )
 
     @staticmethod
     def draw_facial_landmarks(frame: np.ndarray, landmarks_dict: dict):
         """
         Dibuja los hitos anatómicos faciales y la malla conectada en pantalla.
-        Soporta los puntos de Dlib / face_recognition como malla estructural de alta definición.
+        Soporta los puntos de Dlib / face_recognition con trazo engrosado y alta visibilidad.
         """
         if not landmarks_dict:
             return
 
-        color_line = (235, 206, 135)   # Cyan suave
-        color_point = (113, 204, 46)   # Verde esmeralda
+        h, w = frame.shape[:2]
+        # Malla facial más visible ('gordita') adaptativa a la resolución
+        thickness = max(2, int(round(w / 380)))
+        radius = max(3, int(round(w / 260)))
+
+        color_line = (0, 225, 255)     # Oro / Amarillo brillante institucional (BGR)
+        color_point = (40, 255, 120)   # Verde esmeralda neón (BGR)
 
         for feature, points in landmarks_dict.items():
             pts = np.array(points, np.int32)
             # Dibujar polilíneas conectando los puntos del rasgo facial
             is_closed = feature in ("left_eye", "right_eye", "top_lip", "bottom_lip")
-            cv2.polylines(frame, [pts], isClosed=is_closed, color=color_line, thickness=1, lineType=cv2.LINE_AA)
+            cv2.polylines(frame, [pts], isClosed=is_closed, color=color_line, thickness=thickness, lineType=cv2.LINE_AA)
             for (x, y) in points:
-                cv2.circle(frame, (x, y), 2, color_point, -1, lineType=cv2.LINE_AA)
+                cv2.circle(frame, (x, y), radius, color_point, -1, lineType=cv2.LINE_AA)
 
     @staticmethod
     def draw_registration_hud(

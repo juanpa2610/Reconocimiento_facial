@@ -117,8 +117,8 @@ class ThreadedCamera:
             try:
                 cap = cv2.VideoCapture(
                     self.source, cv2.CAP_FFMPEG,
-                    [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 8000,
-                     cv2.CAP_PROP_READ_TIMEOUT_MSEC, 8000],
+                    [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 4000,
+                     cv2.CAP_PROP_READ_TIMEOUT_MSEC, 4000],
                 )
             except Exception:
                 cap = cv2.VideoCapture(self.source, cv2.CAP_FFMPEG)
@@ -255,6 +255,22 @@ class ThreadedCamera:
                 return False, None
             self._delivered_id = self._frame_id
             return True, self._frame.copy()
+
+    def cambiar_origen(self, nuevo_source: Union[int, str]) -> None:
+        """Permite a la GUI cambiar la URL RTSP o IP de la cámara en caliente."""
+        print(f"[*] Cambiando fuente de video a: {nuevo_source}")
+        self.source = nuevo_source
+        self._is_live = isinstance(nuevo_source, int) or str(nuevo_source).lower().startswith(
+            ("rtsp://", "rtsps://", "http://", "https://", "rtmp://", "udp://", "tcp://")
+        )
+        self.no_signal = True
+        cap = self._cap
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                pass
+            self._cap = None
 
     def release(self):
         self._running = False
