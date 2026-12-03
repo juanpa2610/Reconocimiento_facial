@@ -14,7 +14,12 @@ DISEÑO EJECUTIVO Y PROFESIONAL:
 """
 
 from pathlib import Path
-import winsound
+import shutil
+import subprocess
+try:
+    import winsound
+except ImportError:  # Linux y macOS no incluyen winsound
+    winsound = None
 
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
@@ -22,6 +27,7 @@ import cv2
 from PIL import Image, ImageTk
 import numpy as np
 import time
+import math
 import queue
 import threading
 from datetime import datetime
@@ -49,7 +55,9 @@ from src.gui.dialogs import (
     EditarUsuarioDialog,
     CambiarPasswordDialog,
     AvisoPrivacidadDialog,
-    PrimerInicioAdminDialog
+    PrimerInicioAdminDialog,
+    ReconectarCamaraDialog,
+    RegistroIncidenteDialog
 )
 from src.utils.text_filters import (
     normalizar_texto,
@@ -173,7 +181,10 @@ class GuardApp:
 
         self.cap: Optional[ThreadedCamera] = None
         self.is_camera_running = False
+        self._app_running = True
         self._camera_started = False
+        self._alarma_process = None
+        self._alarma_after_id = None
 
         # Estado de alerta manual: se activa con la tecla A durante 3 segundos.
         self._alerta_manual_hasta = 0.0
@@ -186,6 +197,8 @@ class GuardApp:
 
         # Caché de resultados para procesar solo 1 de cada N cuadros (baja latencia)
         self._frame_counter = 0
+        self._cam_connecting_start_time: Optional[float] = time.time()  # Tiempo de inicio de intento de conexión
+        self.CONNECT_TIMEOUT_SECONDS = 12.0  # Límite máximo para mostrar 'Conectando...' antes de error
         self._cache_acceso = []          # lista de dicts con caja + datos de coincidencia
         self._liveness_by_person = {}
         self._liveness_face_key = None
@@ -193,6 +206,7 @@ class GuardApp:
         self._liveness_variation = {}
         self._cache_landmarks = []       # landmarks del rostro en la pestaña de registro
         self._cache_n_rostros_reg = 0
+        self._cache_calidad_reg = (False, "Buscando rostro")
 
         # Auditoría y contadores del día
         self.db_cooldown: Dict[str, float] = {}
@@ -215,6 +229,7 @@ class GuardApp:
         self.var_tipo_registro = tk.StringVar(value="escolar")
         self.datos_escolares_confirmados = False
         self.nuevo_vector_candidato: Optional[np.ndarray] = None
+        self._capturas_vector_registro: List[np.ndarray] = []
         self._registro_liveness_detector = BlinkLivenessDetector()
         self._registro_liveness_active = False
         self._registro_liveness_ok = False
@@ -605,6 +620,7 @@ class GuardApp:
         self._build_tab_seguridad()
 
         self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
+        self.root.bind("<F8>", self._abrir_registro_incidente)
 
     # -------------------------------------------------------------------------
     # PESTAÑA 1: CONTROL DE ACCESO EN VIVO (VIGILANCIA)
@@ -613,9 +629,15 @@ class GuardApp:
         main_box = tk.Frame(self.tab_acceso, bg=self.COLOR_BG)
         main_box.pack(fill=tk.BOTH, expand=True, padx=12, pady=12)
 
-        # Panel izquierdo: Feed de Video
+        # Panel derecho: Tarjeta de Acceso y KPIs para el Guardia (Empacado primero para reservar su espacio)
+        right_panel = tk.Frame(main_box, bg=self.COLOR_BG, width=540, padx=16, pady=10)
+        right_panel.pack(side=tk.RIGHT, fill=tk.Y, padx=(14, 0))
+        right_panel.pack_propagate(False)
+
+        # Panel izquierdo: Feed de Video (Ocupa el espacio restante sin desplazar al panel derecho)
         video_box = tk.Frame(main_box, bg=self.COLOR_PANEL, bd=1, relief=tk.SOLID)
         video_box.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 12))
+        video_box.pack_propagate(False)
 
         v_head = tk.Frame(video_box, bg=self.COLOR_CARD, padx=14, pady=9)
         v_head.pack(fill=tk.X)
@@ -626,13 +648,16 @@ class GuardApp:
                                       font=("Helvetica", 9, "bold"), fg=self.COLOR_GOLD_ITSX, bg=self.COLOR_CARD)
         self.lbl_gate_name.pack(side=tk.RIGHT)
 
+        self.btn_reconectar_cam = tk.Button(
+            v_head, text="📡 Reconectar / Red", font=("Helvetica", 9, "bold"),
+            bg="#1E293B", fg=self.COLOR_GOLD_ITSX, activebackground="#334155", activeforeground="#ffffff",
+            relief=tk.GROOVE, padx=8, pady=2, cursor="hand2",
+            command=self._abrir_reconectar_camara
+        )
+        self.btn_reconectar_cam.pack(side=tk.RIGHT, padx=(0, 10))
+
         self.video_label_acceso = tk.Label(video_box, bg="#050811")
         self.video_label_acceso.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
-
-        # Panel derecho: Tarjeta de Acceso y KPIs para el Guardia (Ampliado)
-        right_panel = tk.Frame(main_box, bg=self.COLOR_BG, width=540, padx=16, pady=10)
-        right_panel.pack(side=tk.RIGHT, fill=tk.BOTH, padx=(14, 0))
-        right_panel.pack_propagate(False)
 
         # Tarjeta Gigante de Verificación
         self.card_frame = tk.Frame(
@@ -713,6 +738,13 @@ class GuardApp:
         self.lbl_count_den.pack()
 
         # Botones de Acción de Guardia
+        btn_incidente = tk.Button(
+            right_panel, text="🚨  Registrar Incidencia / Acceso Manual (F8)", font=("Helvetica", 11, "bold"),
+            bg="#991B1B", fg="#ffffff", activebackground="#B91C1C", activeforeground="#ffffff",
+            relief=tk.FLAT, pady=10, cursor="hand2", command=self._abrir_registro_incidente
+        )
+        btn_incidente.pack(fill=tk.X, pady=(0, 8))
+
         btn_reload = tk.Button(
             right_panel, text="🔄  Sincronizar Base de Datos", font=("Helvetica", 11, "bold"),
             bg=self.COLOR_CARD, fg="#ffffff", activebackground="#334155", activeforeground="#ffffff",
@@ -735,9 +767,15 @@ class GuardApp:
         main_box = tk.Frame(self.tab_registro, bg=self.COLOR_BG)
         main_box.pack(fill=tk.BOTH, expand=True, padx=12, pady=12)
 
-        # Panel izquierdo: Video para captura biométrica
+        # Panel derecho: Flujo Guiado Institucional (Empacado primero para reservar su espacio)
+        right_panel = tk.Frame(main_box, bg=self.COLOR_PANEL, width=640, padx=22, pady=16)
+        right_panel.pack(side=tk.RIGHT, fill=tk.Y, padx=(14, 0))
+        right_panel.pack_propagate(False)
+
+        # Panel izquierdo: Video para captura biométrica (Ocupa el espacio restante)
         video_box = tk.Frame(main_box, bg=self.COLOR_PANEL, bd=1, relief=tk.SOLID)
         video_box.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 12))
+        video_box.pack_propagate(False)
 
         v_head = tk.Frame(video_box, bg=self.COLOR_CARD, padx=14, pady=9)
         v_head.pack(fill=tk.X)
@@ -746,12 +784,6 @@ class GuardApp:
 
         self.video_label_registro = tk.Label(video_box, bg="#050811")
         self.video_label_registro.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
-
-        # Panel derecho: Flujo Guiado Institucional
-        # Panel derecho: Flujo Guiado Institucional (Ampliado para máxima legibilidad y confort visual)
-        right_panel = tk.Frame(main_box, bg=self.COLOR_PANEL, width=640, padx=22, pady=16)
-        right_panel.pack(side=tk.RIGHT, fill=tk.BOTH, padx=(14, 0))
-        right_panel.pack_propagate(False)
 
         # Barra superior con Título y BOTÓN PERMANENTE DE NUEVO REGISTRO / LIMPIAR
         top_bar = tk.Frame(right_panel, bg=self.COLOR_PANEL)
@@ -1020,6 +1052,14 @@ class GuardApp:
         )
         btn_refresh.pack(side=tk.RIGHT, padx=5)
 
+        btn_manual = tk.Button(
+            toolbar, text="📝  Autorizar manualmente (contingencia)",
+            font=("Helvetica", 9, "bold"), bg="#B45309", fg="#ffffff",
+            relief=tk.FLAT, padx=12, pady=6, cursor="hand2",
+            command=self._autorizar_acceso_manual
+        )
+        btn_manual.pack(side=tk.RIGHT, padx=5)
+
         # Tablas con división horizontal
         paned = tk.PanedWindow(main_box, orient=tk.HORIZONTAL, bg=self.COLOR_BG, sashwidth=5)
         paned.pack(fill=tk.BOTH, expand=True)
@@ -1197,25 +1237,44 @@ class GuardApp:
     # -------------------------------------------------------------------------
     def _iniciar_camara(self):
         try:
-            # Lector en hilo aparte: siempre entrega el cuadro MÁS RECIENTE (sin delay acumulado)
-            self.cap = ThreadedCamera(self.video_source)
-            if not self.cap.start():
-                self.cap = None
-                self.lbl_status.config(
-                    text=f"⚠️ No se pudo acceder a la fuente de video '{self.nombre_camara_activa}'.",
-                    fg=self.COLOR_GOLD_ITSX
-                )
-                return
-            self.is_camera_running = True
-            if hasattr(self, "lbl_gate_name"):
-                self.lbl_gate_name.config(text=f"SENSOR: {self.nombre_camara_activa.upper()}")
+            self._cam_connecting_start_time = time.time()
             self.lbl_status.config(
-                text=f"🟢 Transmitiendo en vivo desde: {self.nombre_camara_activa} | ResNet-34 en línea",
-                fg=self.COLOR_GREEN
+                text=f"📡 Conectando con la cámara '{self.nombre_camara_activa}'...",
+                fg=self.COLOR_GOLD_ITSX
             )
-            # Iniciar hilo de visión (procesamiento biométrico fuera del hilo de Tk)
-            self._iniciar_vision_thread()
+            # Iniciar inmediatamente el loop de GUI para que las animaciones corran fluidas
             self._loop_camara()
+
+            # Conexión en hilo de fondo para NO congelar la interfaz con el timeout de FFmpeg
+            def _tarea_inicio():
+                try:
+                    nueva_cap = ThreadedCamera(self.video_source)
+                    exito = nueva_cap.start()
+                    if exito:
+                        def _on_exito():
+                            self.cap = nueva_cap
+                            self.is_camera_running = True
+                            if hasattr(self, "lbl_gate_name"):
+                                self.lbl_gate_name.config(text=f"SENSOR: {self.nombre_camara_activa.upper()}")
+                            self.lbl_status.config(
+                                text=f"🟢 Transmitiendo en vivo desde: {self.nombre_camara_activa} | ResNet-34 en línea",
+                                fg=self.COLOR_GREEN
+                            )
+                            self._iniciar_vision_thread()
+                        self.root.after(0, _on_exito)
+                    else:
+                        nueva_cap.release()
+                        def _on_fallo():
+                            self.cap = None
+                            self.lbl_status.config(
+                                text=f"⚠️ No se pudo acceder a la fuente de video '{self.nombre_camara_activa}'.",
+                                fg=self.COLOR_GOLD_ITSX
+                            )
+                        self.root.after(0, _on_fallo)
+                except Exception as e:
+                    print(f"[!] Error iniciando cámara en segundo plano: {e}")
+
+            threading.Thread(target=_tarea_inicio, daemon=True).start()
         except Exception as e:
             self.lbl_status.config(text=f"[-] Error al abrir video: {e}", fg=self.COLOR_RED)
 
@@ -1232,31 +1291,113 @@ class GuardApp:
                 pass
             self.cap = None
 
+        # Vaciar colas para procesar únicamente cuadros del nuevo origen
+        while not self._vision_queue.empty():
+            try:
+                self._vision_queue.get_nowait()
+            except Exception:
+                pass
+        while not self._vision_result_queue.empty():
+            try:
+                self._vision_result_queue.get_nowait()
+            except Exception:
+                pass
+
         self.video_source = nueva_fuente
         self.nombre_camara_activa = nombre_camara
+        self._cam_connecting_start_time = time.time()
 
         if hasattr(self, "lbl_gate_name"):
             self.lbl_gate_name.config(text=f"SENSOR: {nombre_camara.upper()}")
 
-        try:
-            self.cap = ThreadedCamera(self.video_source)
-            if not self.cap.start():
-                self.cap = None
-                self.lbl_status.config(
-                    text=f"⚠️ No se pudo conectar con la cámara '{nombre_camara}'. Verifique la red.",
-                    fg=self.COLOR_GOLD_ITSX
-                )
-                return False
+        def _tarea_conexion():
+            try:
+                nueva_cap = ThreadedCamera(self.video_source)
+                exito = nueva_cap.start()
+                if exito:
+                    def _on_exito():
+                        self.cap = nueva_cap
+                        self.is_camera_running = True
+                        self.lbl_status.config(
+                            text=f"🟢 Transmitiendo en vivo desde: {nombre_camara} | ResNet-34 en línea",
+                            fg=self.COLOR_GREEN
+                        )
+                        self._iniciar_vision_thread()
+                    self.root.after(0, _on_exito)
+                else:
+                    nueva_cap.release()
+                    def _on_fallo():
+                        self.lbl_status.config(
+                            text=f"⚠️ No se pudo conectar con la cámara '{nombre_camara}'. Verifique la red o credenciales.",
+                            fg=self.COLOR_GOLD_ITSX
+                        )
+                    self.root.after(0, _on_fallo)
+            except Exception as e:
+                def _on_err():
+                    self.lbl_status.config(text=f"[-] Error al cambiar de cámara: {e}", fg=self.COLOR_RED)
+                self.root.after(0, _on_err)
 
-            self.is_camera_running = True
-            self.lbl_status.config(
-                text=f"🟢 Transmitiendo en vivo desde: {nombre_camara} | ResNet-34 en línea",
-                fg=self.COLOR_GREEN
-            )
-            return True
-        except Exception as e:
-            self.lbl_status.config(text=f"[-] Error al cambiar de cámara: {e}", fg=self.COLOR_RED)
-            return False
+        threading.Thread(target=_tarea_conexion, daemon=True).start()
+        return True
+
+    def _abrir_reconectar_camara(self):
+        """Abre el diálogo modal de gestión de red y reconexión de cámara (Sprint 4)."""
+        cam_activa = self.db.obtener_camara_activa()
+        def_user = cam_activa.usuario if (cam_activa and cam_activa.usuario) else "ITSX-2026"
+        def_pass = cam_activa.get_password_plana() if (cam_activa and cam_activa.get_password_plana()) else "Hola12345"
+        def_ip = cam_activa.ip if (cam_activa and cam_activa.ip not in ("0", "")) else "10.184.254.183"
+
+        def _on_reconnect(nueva_ip, usuario, password, ruta):
+            from src.utils.security import build_rtsp_url
+            url = build_rtsp_url(nueva_ip, usuario, password, 554, ruta)
+            nombre = f"Cámara Tapo C310 - Caseta 1 ({nueva_ip})"
+            try:
+                if cam_activa:
+                    self.db.actualizar_camara(
+                        camara_id=cam_activa.id,
+                        nombre=cam_activa.nombre,
+                        ip=nueva_ip,
+                        usuario=usuario,
+                        password_plana=password,
+                        puerto=554,
+                        ruta_rtsp=ruta,
+                        activa=True
+                    )
+                else:
+                    self.db.registrar_camara(
+                        nombre=nombre,
+                        ip=nueva_ip,
+                        usuario=usuario,
+                        password_plana=password,
+                        puerto=554,
+                        ruta_rtsp=ruta,
+                        activa=True
+                    )
+            except Exception as e:
+                print(f"[!] Error actualizando cámara en BD: {e}")
+
+            self._cambiar_fuente_camara(url, nombre)
+
+        ReconectarCamaraDialog(
+            self.root,
+            str(self.video_source),
+            _on_reconnect,
+            default_user=def_user,
+            default_pass=def_pass,
+            default_ip=def_ip
+        )
+
+    def _abrir_registro_incidente(self, event=None):
+        """Abre el modal de contingencia para registro de incidentes y acceso manual (Sprint 4)."""
+        usuario = self.usuario_autenticado.username if getattr(self, "usuario_autenticado", None) else "OPERADOR_GUARDIA"
+        RegistroIncidenteDialog(self.root, usuario, self.db, on_success_callback=self._on_incidente_registrado)
+
+    def _on_incidente_registrado(self):
+        """Callback al guardar exitosamente una incidencia o acceso manual."""
+        self.lbl_status.config(
+            text="✓ Acceso manual / Incidencia registrada exitosamente en la base de datos.",
+            fg=self.COLOR_GREEN
+        )
 
     def _iniciar_vision_thread(self):
         """Lanza el hilo de procesamiento biométrico en segundo plano (fuera del hilo de Tk)."""
@@ -1264,7 +1405,10 @@ class GuardApp:
             return
 
         def _worker():
-            while self.is_camera_running:
+            while getattr(self, "_app_running", True):
+                if not getattr(self, "is_camera_running", False):
+                    time.sleep(0.05)
+                    continue
                 try:
                     item = self._vision_queue.get(timeout=0.5)
                 except queue.Empty:
@@ -1296,7 +1440,8 @@ class GuardApp:
 
                     self._vision_result_queue.put((boxes, encodings, matches, t_proceso, condicion_luz, landmarks, frame_rgb))
                 except Exception as e:
-                    print(f"[!] Error en hilo de visión: {e}")
+                    print(f"[!] Error en hilo de visión: {e}", flush=True)
+                    import traceback; traceback.print_exc()
 
         self._vision_thread = threading.Thread(target=_worker, name="VisionWorker", daemon=True)
         self._vision_thread.start()
@@ -1319,6 +1464,65 @@ class GuardApp:
         """Activa la señal visual roja de la torreta virtual durante 3 segundos."""
         self._alerta_manual_hasta = time.time() + 3.0
         self._alerta_mensaje = mensaje
+
+    def _reproducir_alarma_intruso(self):
+        """Reproduce una alerta breve en Windows o Linux (máximo un segundo)."""
+        self._detener_alarma_intruso()
+        archivo = Path(__file__).resolve().parents[2] / "alarma_intrusos.wav"
+        if winsound is not None:
+            try:
+                winsound.PlaySound(str(archivo), winsound.SND_FILENAME | winsound.SND_ASYNC)
+            except RuntimeError:
+                pass
+        else:
+            for reproductor in ("paplay", "aplay", "ffplay"):
+                ejecutable = shutil.which(reproductor)
+                if not ejecutable:
+                    continue
+                argumentos = [ejecutable, str(archivo)]
+                if reproductor == "aplay":
+                    argumentos.insert(1, "-q")
+                elif reproductor == "ffplay":
+                    argumentos[1:1] = ["-nodisp", "-autoexit", "-loglevel", "quiet"]
+                try:
+                    self._alarma_process = subprocess.Popen(
+                        argumentos, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                    )
+                    break
+                except OSError:
+                    continue
+
+        if self._alarma_process is None and winsound is None:
+            try:
+                self.root.bell()
+            except tk.TclError:
+                pass
+        try:
+            self._alarma_after_id = self.root.after(1000, self._detener_alarma_intruso)
+        except tk.TclError:
+            self._detener_alarma_intruso()
+
+    def _detener_alarma_intruso(self):
+        """Detiene el sonido activo y limpia el temporizador de la alarma."""
+        after_id = self._alarma_after_id
+        self._alarma_after_id = None
+        if after_id:
+            try:
+                self.root.after_cancel(after_id)
+            except tk.TclError:
+                pass
+
+        if winsound is not None:
+            winsound.PlaySound(None, winsound.SND_PURGE)
+
+        proceso = self._alarma_process
+        self._alarma_process = None
+        if proceso is not None and proceso.poll() is None:
+            proceso.terminate()
+            try:
+                proceso.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                proceso.kill()
 
     def _dibujar_alerta_manual(self, frame):
         """Superpone una franja y un borde rojos mientras la alerta esté activa."""
@@ -1355,33 +1559,46 @@ class GuardApp:
         return frame
 
     def _loop_camara(self):
-        if not getattr(self, "is_camera_running", False) or self.cap is None:
-            self.root.after(200, self._loop_camara)
-            return
+        # ── 1. Evaluar si la cámara no está corriendo o se perdió la señal ───
+        cam_inactiva = (not getattr(self, "is_camera_running", False)) or (self.cap is None)
+        no_signal = getattr(self.cap, "no_signal", False) if self.cap else False
 
-        # ── Detectar pérdida / recuperación de señal ──────────────────────────
-        no_signal = getattr(self.cap, "no_signal", False)
-        if no_signal:
-            # Actualizar barra de estado solo 1 vez por transición
-            if not getattr(self, "_cam_no_signal_shown", False):
-                self._cam_no_signal_shown = True
-                self.lbl_status.config(
-                    text="⚠️  Sin señal de cámara — reconectando automáticamente…",
-                    fg=self.COLOR_GOLD_ITSX
-                )
-            # Mostrar overlay animado en el panel de video activo
+        if cam_inactiva or no_signal:
+            t_esperando = time.time() - (self._cam_connecting_start_time or time.time())
             try:
-                tab = self.notebook.index(self.notebook.select())
-                target = self.video_label_acceso if tab == 0 else getattr(self, "video_label_registro", self.video_label_acceso)
-                self._mostrar_sin_senal(target)
-            except Exception:
+                targets = [self.video_label_acceso]
+                if hasattr(self, "video_label_registro"):
+                    targets.append(self.video_label_registro)
+
+                if t_esperando > self.CONNECT_TIMEOUT_SECONDS:
+                    # Se superó el tiempo límite: mostrar pantalla roja de error en ambas pestañas
+                    for tgt in targets:
+                        self._mostrar_error_conexion(tgt, f"No se pudo enlazar '{self.nombre_camara_activa}'")
+                    self.lbl_status.config(
+                        text=f"❌ Error de Conexión: Cámara inaccesible en la red ({self.nombre_camara_activa}). Use 'Reconectar / Red' o presione F8.",
+                        fg=self.COLOR_RED
+                    )
+                else:
+                    # Aún dentro del tiempo de gracia: animar HUD en ambas pestañas fluidamente
+                    for tgt in targets:
+                        self._mostrar_conectando(tgt, f"Conectando con {self.nombre_camara_activa[:30]}...")
+                    self.lbl_status.config(
+                        text=f"📡 Conectando con la cámara '{self.nombre_camara_activa}'...",
+                        fg=self.COLOR_GOLD_ITSX
+                    )
+            except Exception as e:
                 pass
-            self.root.after(500, self._loop_camara)
+            self.root.after(30, self._loop_camara)
             return
 
-        # Cámara recuperó señal
+        # ── 2. Cámara transmitiendo con éxito: resetear cronómetro y estado ──
+        self._cam_connecting_start_time = None
         if getattr(self, "_cam_no_signal_shown", False):
             self._cam_no_signal_shown = False
+            self.lbl_status.config(
+                text=f"🟢 Transmitiendo en vivo desde: {self.nombre_camara_activa} | ResNet-34 en línea",
+                fg=self.COLOR_GREEN
+            )
             self.lbl_status.config(
                 text=f"🟢 Transmitiendo en vivo desde: {self.nombre_camara_activa} | ResNet-34 en línea",
                 fg=self.COLOR_GREEN
@@ -1405,14 +1622,22 @@ class GuardApp:
     def _procesar_cuadro_acceso(self, frame):
         ahora = time.time()
 
-        # Enviar frame al hilo de visión solo cada N frames con timestamp exacto
-        if self._frame_counter % config.PROCESS_EVERY_N_FRAMES == 0:
+        # Enviar un cuadro nuevo solo si no hay otro esperando al hilo de visión.
+        if (self._frame_counter % config.PROCESS_EVERY_N_FRAMES == 0
+                and self._vision_queue.empty()):
             rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             t_inicio = time.perf_counter()
             try:
                 self._vision_queue.put_nowait((t_inicio, rgb_frame))
             except queue.Full:
                 pass
+
+        # Descartar resultados viejos y usar el más reciente para reducir latencia visual.
+        try:
+            while self._vision_result_queue.qsize() > 1:
+                self._vision_result_queue.get_nowait()
+        except queue.Empty:
+            pass
 
         # Recoger resultados del hilo de visión (sin bloquear)
         try:
@@ -1535,7 +1760,7 @@ class GuardApp:
         )
 
         if hay_desconocido and not self._persona_desconocida_detectada:
-            winsound.PlaySound(str(Path(__file__).resolve().parents[2] / "alarma_intrusos.wav"), winsound.SND_FILENAME | winsound.SND_ASYNC)
+            self._reproducir_alarma_intruso()
 
         self._persona_desconocida_detectada = hay_desconocido
 
@@ -1549,20 +1774,36 @@ class GuardApp:
         # Dibujar siempre las cajas en caché sobre el cuadro actual (video fluido entre detecciones)
         for det in self._cache_acceso:
             try:
-                Visualizer.draw_recognition_box(
-                    frame=frame, box=det["box"], nombre=det["nombre"], matricula=det["matricula"],
-                    distancia=det["distancia"], confianza=det["confianza"], es_autorizado=det["auth"]
-                )
+                top, right, bottom, left = det["box"]
                 if det.get("liveness"):
-                    top, right, bottom, left = det["box"]
-                    cv2.rectangle(frame, (left, top), (right, bottom), (0, 255, 255), 2)
-                    cv2.putText(frame, "Verificando vitalidad: parpadee", (left, max(25, top-10)), cv2.FONT_HERSHEY_SIMPLEX, .55, (0,255,255), 2)
+                    # Modo verificación de parpadeo/vitalidad: dibujar caja y banner amarillo limpio
+                    cv2.rectangle(frame, (left, top), (right, bottom), (0, 220, 255), 2)
+                    label_liveness = f"Verificando vitalidad: parpadee ({det['nombre']})"
+                    (tw, th), _ = cv2.getTextSize(label_liveness, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+                    y_box = max(top - 8, th + 8)
+                    cv2.rectangle(frame, (left, y_box - th - 6), (left + tw + 12, y_box + 4), (0, 160, 220), -1)
+                    cv2.putText(frame, label_liveness, (left + 6, y_box - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 2, cv2.LINE_AA)
+                else:
+                    Visualizer.draw_recognition_box(
+                        frame=frame, box=det["box"], nombre=det["nombre"], matricula=det["matricula"],
+                        distancia=det["distancia"], confianza=det["confianza"], es_autorizado=det["auth"]
+                    )
             except Exception as e:
                 print(f"[!] Error al dibujar recuadro facial: {e}")
 
         # La alerta se dibuja al final para que quede visible sobre el video
         # sin interferir con la detección ni con los recuadros biométricos.
         self._dibujar_alerta_manual(frame)
+
+        # Indicador de estado del motor biométrico en esquina inferior izquierda
+        h_f, w_f = frame.shape[:2]
+        worker_vivo = self._vision_thread is not None and self._vision_thread.is_alive()
+        bio_txt = "Motor ResNet-34: ACTIVO" if worker_vivo else "Motor ResNet-34: INACTIVO"
+        bio_color = (0, 220, 100) if worker_vivo else (0, 60, 200)
+        cv2.putText(frame, bio_txt, (10, h_f - 12),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 0, 0), 3, cv2.LINE_AA)
+        cv2.putText(frame, bio_txt, (10, h_f - 12),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.42, bio_color, 1, cv2.LINE_AA)
 
         self._renderizar_tarjeta_acceso(ahora)
         self._mostrar_en_label(frame, self.video_label_acceso)
@@ -1651,6 +1892,10 @@ class GuardApp:
             rgb_frame = cv2.cvtColor(frame_mirror, cv2.COLOR_BGR2RGB)
             boxes = self.encoder.detect_face_locations_scaled(rgb_frame, config.DETECTION_WIDTH)
             self._cache_n_rostros_reg = len(boxes)
+            self._cache_calidad_reg = (
+                self.encoder.assess_capture_quality(rgb_frame, boxes[0])
+                if len(boxes) == 1 else (False, "Debe haber un solo rostro en el encuadre")
+            )
             self._cache_landmarks = (
                 face_recognition.face_landmarks(rgb_frame, face_locations=boxes)
                 if len(boxes) == 1 else []
@@ -1663,14 +1908,25 @@ class GuardApp:
             if config.ENABLE_LIVENESS_CHECK and (self._registro_liveness_active or self._registro_liveness_ok):
                 self._actualizar_liveness_registro(rgb_frame, boxes)
 
-        if self._registro_liveness_active:
+        if getattr(self, "_registro_ya_registrado_detectado", None) and self._cache_n_rostros_reg >= 1:
+            Visualizer.draw_banner(
+                frame_mirror,
+                f"⚠️ YA REGISTRADO: {self._registro_ya_registrado_detectado.nombre} ({self._registro_ya_registrado_detectado.matricula})",
+                color=(0, 0, 240)
+            )
+            if self._cache_landmarks:
+                Visualizer.draw_facial_landmarks(frame_mirror, self._cache_landmarks[0])
+        elif self._registro_liveness_active:
             Visualizer.draw_banner(frame_mirror, "Verificando vitalidad: parpadee", color=(0, 220, 255))
         elif self._registro_liveness_ok:
-            Visualizer.draw_banner(frame_mirror, "Vitalidad verificada | Presione 'Capturar rostro verificado'", color=(46, 204, 113))
+            Visualizer.draw_banner(frame_mirror, "Vitalidad verificada | Listo para guardar", color=(46, 204, 113))
+        elif self._cache_n_rostros_reg == 1 and not self._cache_calidad_reg[0]:
+            Visualizer.draw_banner(frame_mirror, self._cache_calidad_reg[1], color=(50, 100, 255))
         elif self._cache_n_rostros_reg == 1 and self._cache_landmarks:
             Visualizer.draw_facial_landmarks(frame_mirror, self._cache_landmarks[0])
             Visualizer.draw_banner(frame_mirror, "Rostro Enfocado | Presione 'Escanear Rostro'", color=(46, 204, 113))
         elif self._cache_n_rostros_reg == 0:
+            self._registro_ya_registrado_detectado = None
             Visualizer.draw_banner(frame_mirror, "Buscando rostro... Enfoquese al centro", color=(23, 192, 235))
         else:
             Visualizer.draw_banner(frame_mirror, "Multiples personas detectadas", color=(52, 73, 235))
@@ -1678,7 +1934,7 @@ class GuardApp:
         self._mostrar_en_label(frame_mirror, self.video_label_registro)
 
     def _actualizar_liveness_registro(self, rgb_frame, boxes):
-        """Actualiza la prueba de parpadeo y ata su resultado al rostro observado."""
+        """Actualiza la prueba de parpadeo de forma ultra-rápida sin congelar la GUI."""
         if len(boxes) != 1 or not self._cache_landmarks:
             self._registro_liveness_detector.reset()
             self._registro_liveness_encoding = None
@@ -1694,31 +1950,16 @@ class GuardApp:
                 self.btn_escanear.config(text="🔄  Reintentar prueba de vitalidad", state=tk.NORMAL)
             return
 
-        encodings = self.encoder.extract_encodings(rgb_frame, boxes)
-        if not encodings:
-            return
-        current = encodings[0]
-        if self._registro_liveness_encoding is None:
-            self._registro_liveness_encoding = current
-        else:
-            delta = float(np.linalg.norm(self._registro_liveness_encoding - current))
-            if delta > config.FACE_DISTANCE_THRESHOLD:
-                self._registro_liveness_detector.reset()
-                self._registro_liveness_encoding = current
-                self._registro_liveness_started_at = time.time()
-                if self._registro_liveness_ok:
-                    self._invalidar_captura_registro("Cambió la persona frente a la cámara. Repita la prueba de vitalidad.")
-
         if self._registro_liveness_active:
             live, _ear, _blinks = self._registro_liveness_detector.update(self._cache_landmarks[0])
             if live:
                 self._registro_liveness_active = False
                 self._registro_liveness_ok = True
                 self.lbl_scan_result.config(
-                    text="✅ Vitalidad verificada. Presione 'Capturar rostro verificado' para continuar.",
+                    text="✅ Vitalidad verificada. Procesando escaneo...",
                     fg="#34D399", bg="#064E3B"
                 )
-                self.btn_escanear.config(text="📸  Capturar rostro verificado", state=tk.NORMAL)
+                self.root.after(40, self._accion_escanear_rostro)
             elif time.time() - (self._registro_liveness_started_at or time.time()) >= config.LIVENESS_TIMEOUT_SECONDS:
                 self._registro_liveness_active = False
                 self._registro_liveness_ok = False
@@ -1733,6 +1974,7 @@ class GuardApp:
 
     def _invalidar_captura_registro(self, mensaje):
         self.nuevo_vector_candidato = None
+        self._capturas_vector_registro = []
         self._registro_liveness_ok = False
         self._registro_liveness_detector.reset()
         self._registro_liveness_encoding = None
@@ -1749,10 +1991,18 @@ class GuardApp:
 
     def _mostrar_en_label(self, frame, label_widget):
         h, w, _ = frame.shape
-        target_w = max(420, label_widget.winfo_width())
-        target_h = max(320, label_widget.winfo_height())
+        parent = label_widget.master
+        pw = parent.winfo_width()
+        ph = parent.winfo_height()
+
+        if pw > 20 and ph > 20:
+            target_w = max(320, pw - 24)
+            target_h = max(240, ph - 64)
+        else:
+            target_w, target_h = 640, 480
 
         scale = min(target_w / w, target_h / h)
+        scale = min(scale, 1.0)
         new_w = max(10, int(w * scale))
         new_h = max(10, int(h * scale))
 
@@ -1762,6 +2012,194 @@ class GuardApp:
         img_pil = Image.fromarray(rgb_img)
         img_tk = ImageTk.PhotoImage(image=img_pil)
 
+        label_widget.img_tk = img_tk
+        label_widget.configure(image=img_tk)
+
+    def _mostrar_conectando(self, label_widget, mensaje: str = "Conectando con la camara..."):
+        """HUD de 'Conectando...' que llena todo el area del label de video."""
+        try:
+            parent = label_widget.master
+            pw = parent.winfo_width()
+            ph = parent.winfo_height()
+            w = max(640, pw - 24) if pw > 20 else 640
+            h = max(480, ph - 64) if ph > 20 else 480
+        except Exception:
+            w, h = 640, 480
+
+        cx, cy = w // 2, h // 2
+        t_now = time.time()
+
+        # ── Fondo: gradiente simulado con bandas horizontales ───────────────
+        frame = np.zeros((h, w, 3), dtype=np.uint8)
+        for y in range(h):
+            v = int(8 + (y / h) * 20)
+            frame[y, :] = (v, v + 4, v + 18)
+
+        # ── Grid de puntos tenue (estilo scifi / biométrico) ─────────────
+        for gy in range(0, h, 32):
+            for gx in range(0, w, 32):
+                cv2.circle(frame, (gx, gy), 1, (30, 50, 90), -1)
+
+        # ── Línea horizontal de barrido animada ─────────────────────────
+        scan_y = int((t_now * 80) % h)
+        cv2.line(frame, (0, scan_y), (w, scan_y), (20, 60, 160), 1)
+        # halo de la línea de barrido
+        for dy in range(1, 6):
+            alpha_val = int(40 * (1 - dy / 6))
+            if 0 <= scan_y - dy < h:
+                frame[scan_y - dy, :] = np.clip(frame[scan_y - dy, :].astype(int) + alpha_val, 0, 255)
+
+        # ── Hexágono central (anillos de señal) ──────────────────────────
+        ring_base = min(w, h) // 7
+        pulse = abs(math.sin(t_now * 1.5))
+        for i, (r, alpha, thick) in enumerate([
+            (ring_base + int(pulse * 10),     55,  1),
+            (ring_base * 2 + int(pulse * 6),  35,  1),
+            (ring_base * 3 + int(pulse * 3),  20,  1),
+        ]):
+            color = (int(40 + alpha), int(80 + alpha * 2), int(180 + alpha))
+            cv2.circle(frame, (cx, cy - h // 10), r, color, thick, cv2.LINE_AA)
+
+        # ── Icono central: escudo / cámara ────────────────────────────────
+        icon_r = ring_base - 4
+        cv2.circle(frame, (cx, cy - h // 10), icon_r, (40, 100, 220), -1)
+        cv2.circle(frame, (cx, cy - h // 10), icon_r, (80, 160, 255), 2, cv2.LINE_AA)
+        # cámara simplificada dentro del círculo
+        cam_x, cam_y = cx - icon_r // 2 + 2, cy - h // 10 - icon_r // 3
+        cv2.rectangle(frame, (cam_x, cam_y), (cam_x + icon_r - 2, cam_y + icon_r // 2), (180, 220, 255), 2)
+        cv2.circle(frame, (cx, cy - h // 10), icon_r // 3, (200, 230, 255), 2)
+
+        # ── Texto principal ───────────────────────────────────────────────
+        # Recortar mensaje para que no desborde
+        msg_disp = mensaje[:50] if len(mensaje) > 50 else mensaje
+        font = cv2.FONT_HERSHEY_DUPLEX
+        txt_scale = max(0.55, min(0.9, w / 900))
+        (tw, th_), _ = cv2.getTextSize(msg_disp, font, txt_scale, 1)
+        tx = max(10, cx - tw // 2)
+        ty = cy + h // 10 + 20
+
+        # Sombra
+        cv2.putText(frame, msg_disp, (tx + 1, ty + 1), font, txt_scale, (0, 0, 0), 2, cv2.LINE_AA)
+        cv2.putText(frame, msg_disp, (tx, ty), font, txt_scale, (120, 190, 255), 1, cv2.LINE_AA)
+
+        # ── Dots animados ─────────────────────────────────────────────────
+        dots = "●" * (int(t_now * 2.5) % 4)
+        (dw, _), _ = cv2.getTextSize(dots, font, txt_scale * 0.9, 1)
+        cv2.putText(frame, dots, (cx - dw // 2, ty + 32),
+                    font, txt_scale * 0.9, (60, 140, 240), 1, cv2.LINE_AA)
+
+        # ── Barra de progreso pulsante ────────────────────────────────────
+        bar_w = w * 2 // 5
+        bar_h = max(4, h // 90)
+        bar_x = cx - bar_w // 2
+        bar_y = ty + 56
+        cv2.rectangle(frame, (bar_x, bar_y), (bar_x + bar_w, bar_y + bar_h), (25, 45, 90), -1)
+        fill_w = int(bar_w * (0.4 + 0.5 * abs(math.sin(t_now * 0.8))))
+        cv2.rectangle(frame, (bar_x, bar_y), (bar_x + fill_w, bar_y + bar_h), (60, 140, 255), -1)
+
+        # ── Texto de ayuda inferior ───────────────────────────────────────
+        ayuda = "Use 'Reconectar / Red' si tarda mas de 15 s"
+        (aw, _), _ = cv2.getTextSize(ayuda, cv2.FONT_HERSHEY_SIMPLEX, 0.38, 1)
+        cv2.putText(frame, ayuda, (cx - aw // 2, h - 16),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.38, (50, 80, 130), 1, cv2.LINE_AA)
+
+        # ── Esquinas decorativas (corner brackets) ────────────────────────
+        blen, bthick = min(30, w // 20), 2
+        for (bx, by), (sx, sy) in [
+            ((10, 10), (1, 1)), ((w - 10, 10), (-1, 1)),
+            ((10, h - 10), (1, -1)), ((w - 10, h - 10), (-1, -1))
+        ]:
+            cv2.line(frame, (bx, by), (bx + sx * blen, by), (60, 120, 220), bthick)
+            cv2.line(frame, (bx, by), (bx, by + sy * blen), (60, 120, 220), bthick)
+
+        # ── Timestamp ──────────────────────────────────────────────────────
+        ts = time.strftime("%Y-%m-%d  %H:%M:%S")
+        cv2.putText(frame, ts, (12, 22),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.42, (40, 70, 130), 1, cv2.LINE_AA)
+
+        img_pil = Image.fromarray(frame)
+        img_tk = ImageTk.PhotoImage(image=img_pil)
+        label_widget.img_tk = img_tk
+        label_widget.configure(image=img_tk)
+
+    def _mostrar_error_conexion(self, label_widget, detalle: str = "Camara fuera de linea"):
+        """HUD de 'Error de Conexión' que se muestra tras agotarse el tiempo límite."""
+        try:
+            parent = label_widget.master
+            pw = parent.winfo_width()
+            ph = parent.winfo_height()
+            w = max(640, pw - 24) if pw > 20 else 640
+            h = max(480, ph - 64) if ph > 20 else 480
+        except Exception:
+            w, h = 640, 480
+
+        cx, cy = w // 2, h // 2
+
+        # Fondo rojo oscuro con tinte de alerta
+        frame = np.zeros((h, w, 3), dtype=np.uint8)
+        for y in range(h):
+            v = int(12 + (y / h) * 15)
+            frame[y, :] = (v, v + 2, v + 28)
+
+        # Malla de puntos de fondo
+        for gy in range(0, h, 32):
+            for gx in range(0, w, 32):
+                cv2.circle(frame, (gx, gy), 1, (40, 30, 80), -1)
+
+        # Panel central rojo/granate
+        px1, py1 = max(10, cx - 280), max(10, cy - 140)
+        px2, py2 = min(w - 10, cx + 280), min(h - 10, cy + 140)
+        overlay = frame.copy()
+        cv2.rectangle(overlay, (px1, py1), (px2, py2), (20, 15, 60), -1)
+        cv2.addWeighted(overlay, 0.85, frame, 0.15, 0, frame)
+        cv2.rectangle(frame, (px1, py1), (px2, py2), (40, 50, 180), 2)
+
+        # Icono de advertencia / triángulo rojo
+        tri_size = 35
+        tri_pts = np.array([
+            [cx, cy - 65 - tri_size],
+            [cx - tri_size, cy - 65 + tri_size],
+            [cx + tri_size, cy - 65 + tri_size]
+        ])
+        cv2.drawContours(frame, [tri_pts], 0, (30, 40, 200), -1)
+        cv2.drawContours(frame, [tri_pts], 0, (60, 90, 255), 2)
+        cv2.putText(frame, "!", (cx - 7, cy - 50),
+                    cv2.FONT_HERSHEY_DUPLEX, 1.2, (255, 255, 255), 2, cv2.LINE_AA)
+
+        # Título principal de error
+        titulo = "ERROR DE CONEXION CON SENSOR"
+        (tw, _), _ = cv2.getTextSize(titulo, cv2.FONT_HERSHEY_DUPLEX, 0.7, 2)
+        cv2.putText(frame, titulo, (cx - tw // 2, cy + 5),
+                    cv2.FONT_HERSHEY_DUPLEX, 0.7, (80, 100, 255), 2, cv2.LINE_AA)
+
+        # Subtítulo explicativo
+        det_disp = detalle[:55]
+        (dw, _), _ = cv2.getTextSize(det_disp, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+        cv2.putText(frame, det_disp, (cx - dw // 2, cy + 35),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (160, 170, 210), 1, cv2.LINE_AA)
+
+        # Instrucciones para el guardia
+        instruccion = "1. Verifique Wi-Fi/IP con boton 'Reconectar / Red'  |  2. Presione F8 para Acceso Manual"
+        (iw, _), _ = cv2.getTextSize(instruccion, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)
+        cv2.putText(frame, instruccion, (cx - iw // 2, cy + 70),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.42, (100, 220, 255), 1, cv2.LINE_AA)
+
+        # Esquinas decorativas en color de alerta
+        blen = min(25, w // 20)
+        for (bx, by), (sx, sy) in [
+            ((10, 10), (1, 1)), ((w - 10, 10), (-1, 1)),
+            ((10, h - 10), (1, -1)), ((w - 10, h - 10), (-1, -1))
+        ]:
+            cv2.line(frame, (bx, by), (bx + sx * blen, by), (50, 70, 220), 2)
+            cv2.line(frame, (bx, by), (bx, by + sy * blen), (50, 70, 220), 2)
+
+        # Timestamp
+        ts = time.strftime("%Y-%m-%d  %H:%M:%S")
+        cv2.putText(frame, f"FALLA REGISTRADA: {ts}", (12, 22),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.42, (60, 60, 180), 1, cv2.LINE_AA)
+
+        img_pil = Image.fromarray(frame)
+        img_tk = ImageTk.PhotoImage(image=img_pil)
         label_widget.img_tk = img_tk
         label_widget.configure(image=img_tk)
 
@@ -1937,23 +2375,7 @@ class GuardApp:
             self.ent_otro_motivo.delete(0, tk.END)
 
     def _accion_escanear_rostro(self):
-        """Escanea el rostro en vivo y extrae el template biométrico de 1024 bytes."""
-        if config.ENABLE_LIVENESS_CHECK and not self._registro_liveness_ok:
-            if self._registro_liveness_active:
-                return
-            self.nuevo_vector_candidato = None
-            self.btn_guardar.config(state=tk.DISABLED)
-            self._registro_liveness_detector.reset()
-            self._registro_liveness_encoding = None
-            self._registro_liveness_started_at = time.time()
-            self._registro_liveness_active = True
-            self.lbl_scan_result.config(
-                text="👁️ Verificando vitalidad: parpadee frente a la cámara. No se guardará una fotografía.",
-                fg="#FDE047", bg="#78350F"
-            )
-            self.btn_escanear.config(text="⏳  Verificando vitalidad…", state=tk.DISABLED)
-            return
-
+        """Escanea el rostro en vivo, valida duplicados inmediatamente y extrae el template biométrico."""
         modo = self.var_tipo_registro.get()
         if modo == "escolar" and not self.datos_escolares_confirmados:
             messagebox.showwarning(
@@ -1985,7 +2407,7 @@ class GuardApp:
             messagebox.showerror("Error de Cámara", "La cámara no está disponible.")
             return
 
-        ret, frame = self.cap.read(timeout=2.0)
+        ret, frame = self.cap.read(timeout=1.0)
         if not ret:
             self._registro_liveness_active = False
             self._registro_liveness_ok = False
@@ -1995,10 +2417,8 @@ class GuardApp:
         frame_mirror = cv2.flip(frame, 1)
         rgb_frame = cv2.cvtColor(frame_mirror, cv2.COLOR_BGR2RGB)
 
-        boxes = self.encoder.detect_face_locations_scaled(rgb_frame, max(config.DETECTION_WIDTH, 640))
+        boxes = self.encoder.detect_face_locations_scaled(rgb_frame, config.DETECTION_WIDTH)
         if len(boxes) == 0:
-            self._registro_liveness_ok = False
-            self._registro_liveness_encoding = None
             self.lbl_scan_result.config(
                 text="❌ No se detectó ningún rostro. Colóquese de frente al centro con buena iluminación.",
                 fg="#FCA5A5",
@@ -2007,8 +2427,6 @@ class GuardApp:
             return
 
         if len(boxes) > 1:
-            self._registro_liveness_ok = False
-            self._registro_liveness_encoding = None
             self.lbl_scan_result.config(
                 text="❌ Múltiples personas en el encuadre. Solo debe colocarse UNA persona a la vez.",
                 fg="#FCA5A5",
@@ -2016,11 +2434,15 @@ class GuardApp:
             )
             return
 
+        calidad_ok, mensaje_calidad = self.encoder.assess_capture_quality(rgb_frame, boxes[0])
+        if not calidad_ok:
+            self.lbl_scan_result.config(text=f"❌ {mensaje_calidad}", fg="#FCA5A5", bg="#450A0A")
+            return
+
         encodings = self.encoder.extract_encodings(rgb_frame, boxes)
         if not encodings:
-            self._registro_liveness_ok = False
             self.lbl_scan_result.config(
-                text="❌ No se pudo extraer el template biométrico.",
+                text="❌ No se pudo extraer el template biométrico. Intente de nuevo.",
                 fg="#FCA5A5",
                 bg="#450A0A"
             )
@@ -2028,50 +2450,82 @@ class GuardApp:
 
         candidato_vector = encodings[0]
 
-        if config.ENABLE_LIVENESS_CHECK:
-            if not self._registro_liveness_ok or self._registro_liveness_encoding is None:
-                self._invalidar_captura_registro("Debe completar la prueba de vitalidad antes de guardar.")
-                return
-            if float(np.linalg.norm(self._registro_liveness_encoding - candidato_vector)) > config.FACE_DISTANCE_THRESHOLD:
-                self._invalidar_captura_registro("El rostro capturado no coincide con quien realizó el parpadeo. Repita el escaneo.")
-                return
-
-        # VALIDACIÓN BIOMÉTRICA INMEDIATA EN BD
+        # ── VERIFICACIÓN DE DUPLICADO INMEDIATA (¡AL MOMENTO DE ESCANEAR!) ──
         ya_registrado, est_existente, dist = verificar_rostro_previo(candidato_vector, self.db)
-
         if ya_registrado and est_existente:
             self.nuevo_vector_candidato = None
+            self._capturas_vector_registro = []
             self._registro_liveness_ok = False
+            self._registro_liveness_active = False
             self._registro_liveness_detector.reset()
             self._registro_liveness_encoding = None
             self.btn_guardar.config(state=tk.DISABLED)
+            self._registro_ya_registrado_detectado = est_existente
 
-            alerta_msg = (
-                f"⚠️ ¡ALTO! Este rostro YA ESTÁ REGISTRADO en el ITSX:\n\n"
-                f"• Nombre: {est_existente.nombre}\n"
-                f"• Identificador: {est_existente.matricula}\n"
-                f"• Carrera/Detalle: {est_existente.carrera or 'Sin detalle'}\n"
-                f"• Distancia L2: {dist:.4f} (<= {config.FACE_DISTANCE_THRESHOLD:.2f})\n\n"
-                f"No es necesario volver a registrarlo."
-            )
             self.lbl_scan_result.config(
                 text=f"⚠️ ROSTRO YA REGISTRADO: {est_existente.nombre} ({est_existente.matricula}). No requiere nuevo registro.",
                 fg="#FCD34D",
                 bg="#451A03"
             )
+            alerta_msg = (
+                f"⚠️ ¡ALTO! Este rostro YA ESTÁ REGISTRADO en el sistema:\n\n"
+                f"• Nombre: {est_existente.nombre}\n"
+                f"• Matrícula/ID: {est_existente.matricula}\n"
+                f"• Carrera/Detalle: {est_existente.carrera or 'Sin detalle'}\n"
+                f"• Similitud (Distancia L2): {dist:.4f} (<= {config.FACE_DISTANCE_THRESHOLD:.2f})\n\n"
+                f"Esta persona ya cuenta con su registro biométrico activo."
+            )
             messagebox.showwarning("Rostro Ya Registrado en el ITSX", alerta_msg)
             return
 
-        # Rostro nuevo y legítimo
+        # Si el rostro es NUEVO y requiere prueba de vitalidad rápida:
+        if config.ENABLE_LIVENESS_CHECK and not self._registro_liveness_ok:
+            if not self._registro_liveness_active:
+                self.nuevo_vector_candidato = None
+                self.btn_guardar.config(state=tk.DISABLED)
+                self._registro_liveness_detector.reset()
+                self._registro_liveness_started_at = time.time()
+                self._registro_liveness_active = True
+                self.lbl_scan_result.config(
+                    text="👁️ Verificando vitalidad: parpadee una vez frente a la cámara...",
+                    fg="#FDE047", bg="#78350F"
+                )
+                self.btn_escanear.config(text="⏳  Parpadee frente a la cámara…", state=tk.DISABLED)
+            return
+
+        # Rostro nuevo y vitalidad aprobada
+        if self._capturas_vector_registro:
+            distancia_misma_persona = min(
+                float(np.linalg.norm(v - candidato_vector)) for v in self._capturas_vector_registro
+            )
+            if distancia_misma_persona > 0.70:
+                self.lbl_scan_result.config(
+                    text="❌ El rostro parece distinto al de las capturas previas. Confirme la identidad y vuelva a intentar.",
+                    fg="#FCA5A5", bg="#450A0A"
+                )
+                return
+            if distancia_misma_persona <= 0.30:
+                self.lbl_scan_result.config(
+                    text="❌ Captura demasiado similar a una anterior. Cambie ligeramente el ángulo o la expresión.",
+                    fg="#FCA5A5", bg="#450A0A"
+                )
+                return
+
+        self._capturas_vector_registro.append(candidato_vector)
         self.nuevo_vector_candidato = candidato_vector
         self._registro_liveness_active = False
+        self._registro_ya_registrado_detectado = None
         self.lbl_scan_result.config(
-            text="✅ ¡Rostro verificado y vector de 1024 bytes extraído en memoria! Acepte el Aviso de Privacidad y guarde el registro.",
+            text=f"✅ Captura {len(self._capturas_vector_registro)}/5 aceptada. Puede guardar ahora o tomar otro ángulo.",
             fg="#34D399",
             bg="#064E3B"
         )
         self.step3_box.config(fg=self.COLOR_GREEN)
         self.btn_guardar.config(state=tk.NORMAL)
+        if len(self._capturas_vector_registro) < 5:
+            self.btn_escanear.config(text=f"📸  Capturar otro ángulo ({len(self._capturas_vector_registro)}/5)", state=tk.NORMAL)
+        else:
+            self.btn_escanear.config(text="✅  Máximo de 5 capturas alcanzado", state=tk.DISABLED)
 
     def _abrir_modal_aviso_privacidad(self):
         """Abre el Aviso de Privacidad con opción de otorgar o denegar consentimiento expreso (LFPDPPP)."""
@@ -2182,11 +2636,12 @@ class GuardApp:
             return
 
         try:
+            cantidad_capturas = len(self._capturas_vector_registro or [self.nuevo_vector_candidato])
             self.db.save_estudiante(
                 matricula=matricula,
                 nombre=nombre,
                 carrera=detalle_carrera,
-                embedding=self.nuevo_vector_candidato
+                embedding=np.asarray(self._capturas_vector_registro or [self.nuevo_vector_candidato], dtype=np.float64)
             )
 
             # Registrar formalmente el consentimiento en base de datos (PB-08)
@@ -2198,6 +2653,7 @@ class GuardApp:
             )
 
             self.nuevo_vector_candidato = None
+            self._capturas_vector_registro = []
             self._registro_liveness_active = False
             self._registro_liveness_ok = False
             self._registro_liveness_detector.reset()
@@ -2205,7 +2661,7 @@ class GuardApp:
             self._recargar_alumnos()
 
             self.lbl_scan_result.config(
-                text=f"🎉 ¡Éxito! '{nombre}' incorporado al padrón del ITSX (1024 bytes cifrados).",
+                text=f"🎉 ¡Éxito! '{nombre}' incorporado al padrón del ITSX ({cantidad_capturas} capturas biométricas cifradas).",
                 fg="#34D399",
                 bg="#064E3B"
             )
@@ -2217,7 +2673,7 @@ class GuardApp:
                 f"✓ Persona: {nombre}\n"
                 f"✓ Identificador: {matricula}\n"
                 f"✓ Detalle: {detalle_carrera}\n\n"
-                f"✓ Vector biométrico cifrado en reposo (LFPDPPP).\n"
+                f"✓ {cantidad_capturas} captura(s) biométrica(s) cifrada(s) en reposo (LFPDPPP).\n"
                 f"✓ Fotograma destruido de memoria RAM.\n\n"
                 f"¿Desea registrar a otra persona ahora?"
             )
@@ -2233,6 +2689,7 @@ class GuardApp:
     def _limpiar_formulario_registro(self):
         """Limpia y resetea el formulario por completo para permitir registros consecutivos sin bloqueos."""
         self.nuevo_vector_candidato = None
+        self._capturas_vector_registro = []
         self._registro_liveness_active = False
         self._registro_liveness_ok = False
         self._registro_liveness_encoding = None
@@ -2283,6 +2740,7 @@ class GuardApp:
             self.step2_box.config(fg=self.COLOR_TEXT_MUTED)
         if hasattr(self, "step3_box"):
             self.step3_box.config(fg=self.COLOR_TEXT_MUTED)
+        self._registro_ya_registrado_detectado = None
         if hasattr(self, "btn_guardar"):
             self.btn_guardar.config(state=tk.DISABLED)
         if hasattr(self, "btn_escanear"):
@@ -2765,6 +3223,84 @@ class GuardApp:
         self._filtrar_accesos()
         self._filtrar_estudiantes()
 
+    def _autorizar_acceso_manual(self):
+        """Registra una autorización excepcional identificada y con motivo obligatorio."""
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Autorización manual de contingencia")
+        dialog.configure(bg=self.COLOR_PANEL)
+        dialog.transient(self.root)
+        dialog.grab_set()
+        dialog.resizable(False, False)
+        body = tk.Frame(dialog, bg=self.COLOR_PANEL, padx=18, pady=16)
+        body.pack(fill=tk.BOTH, expand=True)
+        tk.Label(body, text="REGISTRO MANUAL DE ACCESO", font=("Helvetica", 12, "bold"),
+                 fg=self.COLOR_GOLD_ITSX, bg=self.COLOR_PANEL).pack(anchor=tk.W, pady=(0, 8))
+        tk.Label(body, text="Úselo cuando la cámara no esté disponible. Se auditará como contingencia.",
+                 wraplength=420, justify=tk.LEFT, fg=self.COLOR_TEXT, bg=self.COLOR_PANEL).pack(anchor=tk.W, pady=(0, 10))
+        tk.Label(body, text="Matrícula / identificador:", fg=self.COLOR_TEXT, bg=self.COLOR_PANEL).pack(anchor=tk.W)
+        ent_mat = tk.Entry(body, width=38)
+        ent_mat.pack(fill=tk.X, pady=(2, 8))
+        tk.Label(body, text="Nombre (necesario si la base de datos no responde):", fg=self.COLOR_TEXT, bg=self.COLOR_PANEL).pack(anchor=tk.W)
+        ent_nombre_manual = tk.Entry(body, width=38)
+        ent_nombre_manual.pack(fill=tk.X, pady=(2, 8))
+        tk.Label(body, text="Motivo obligatorio:", fg=self.COLOR_TEXT, bg=self.COLOR_PANEL).pack(anchor=tk.W)
+        ent_motivo = tk.Entry(body, width=38)
+        ent_motivo.pack(fill=tk.X, pady=(2, 12))
+
+        def guardar():
+            matricula = ent_mat.get().strip().upper()
+            nombre_manual = ent_nombre_manual.get().strip()
+            motivo = ent_motivo.get().strip()
+            if not matricula or not motivo:
+                messagebox.showwarning("Datos requeridos", "Ingrese identificador y motivo.", parent=dialog)
+                return
+            estudiante = None
+            base_disponible = True
+            try:
+                estudiante = self.db.get_estudiante_by_matricula(matricula)
+            except Exception:
+                base_disponible = False
+            if base_disponible and (not estudiante or not estudiante.activo):
+                messagebox.showerror("No encontrado", "El identificador no corresponde a una persona activa del padrón.", parent=dialog)
+                return
+            if not estudiante and not nombre_manual:
+                messagebox.showwarning("Nombre requerido", "La base no respondió: capture el nombre para dejar un registro manual pendiente.", parent=dialog)
+                return
+            nombre_autorizado = estudiante.nombre if estudiante else nombre_manual
+            estudiante_id = estudiante.id if estudiante else None
+            operador = self.current_user.username if self.current_user else "OPERADOR_DESCONOCIDO"
+            try:
+                acceso = self.db.log_acceso(
+                    estudiante_id=estudiante_id, matricula=matricula,
+                    nombre=nombre_autorizado, distancia=0.0, estado="PERMITIDO",
+                    tipo_usuario="contingencia_manual",
+                    condicion_luz=f"Manual por {operador}: {motivo[:180]}"
+                )
+                try:
+                    self.db.log_auditoria(
+                        operador, "AUTORIZAR_ACCESO_MANUAL", "ACCESO",
+                        f"Autorización manual para {matricula} ({nombre_autorizado}); motivo: {motivo[:300]}",
+                        "EXITO"
+                    )
+                except Exception as exc:
+                    # log_acceso ya coloca el evento en el buffer durable si la BD no responde.
+                    print(f"[!] Evento manual guardado en contingencia; auditoría inmediata pendiente: {exc}")
+                resultado = "guardado en el buffer de contingencia para sincronización" if acceso.id == -1 else "guardado en la bitácora"
+                messagebox.showinfo("Acceso registrado", f"Autorización manual registrada para {nombre_autorizado} y {resultado}.", parent=dialog)
+                dialog.destroy()
+                try:
+                    self._cargar_tablas_bitacora()
+                except Exception:
+                    pass
+            except Exception as exc:
+                messagebox.showerror("No se pudo registrar", str(exc), parent=dialog)
+
+        actions = tk.Frame(body, bg=self.COLOR_PANEL)
+        actions.pack(fill=tk.X)
+        tk.Button(actions, text="Cancelar", command=dialog.destroy).pack(side=tk.RIGHT, padx=(6, 0))
+        tk.Button(actions, text="Registrar autorización", command=guardar).pack(side=tk.RIGHT)
+        ent_mat.focus_set()
+
     def _filtrar_accesos(self):
         """
         Filtra la tabla de accesos por estado, rango de fechas, rango de horas y texto en tiempo real (PB-07).
@@ -2916,7 +3452,8 @@ class GuardApp:
                     log.matricula or "---",
                     nom,
                     f"{log.distancia:.3f}",
-                    "✓ AUTORIZADO" if log.estado == "PERMITIDO" else "✗ DENEGADO"
+                    ("✓ AUTORIZADO · MANUAL" if getattr(log, "tipo_usuario", "") == "contingencia_manual"
+                     else "✓ AUTORIZADO") if log.estado == "PERMITIDO" else "✗ DENEGADO"
                 ),
                 tags=(estado_tag,)
             )
@@ -3261,6 +3798,7 @@ class GuardApp:
             self._cargar_tablas_bitacora()
 
     def _on_close(self):
+        self._app_running = False
         self.is_camera_running = False
         if self.cap is not None:
             self.cap.release()

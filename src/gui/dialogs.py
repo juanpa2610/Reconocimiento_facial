@@ -10,6 +10,8 @@ Incluye:
 """
 
 import os
+import threading
+from datetime import datetime
 import tkinter as tk
 from tkinter import ttk, messagebox
 from typing import Optional, Tuple, List, Dict
@@ -1308,6 +1310,223 @@ class PrimerInicioAdminDialog(tk.Toplevel):
             self.destroy()
         except Exception as e:
             self.lbl_error.config(text=f"Error al guardar: {e}")
+
+
+class ReconectarCamaraDialog(tk.Toplevel):
+    """Diálogo modal para reconectar la cámara IP o auto-detectar su nueva dirección en la subred local (Sprint 4)."""
+    def __init__(self, parent, camara_actual: str, on_reconnect_callback, default_user: str = "ITSX-2026", default_pass: str = "Hola12345", default_ip: str = ""):
+        super().__init__(parent)
+        self.title("ITSX - Gestión de Red y Reconexión de Cámara")
+        self.geometry("520x460")
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+
+        self.on_reconnect_callback = on_reconnect_callback
+
+        pad = ttk.Frame(self, padding=20)
+        pad.pack(fill="both", expand=True)
+
+        ttk.Label(pad, text="📡 Estado del Enlace de Cámara (RTSP)", font=("Helvetica", 12, "bold")).pack(anchor="w", pady=(0, 4))
+        ttk.Label(pad, text=f"Origen actual: {camara_actual}", foreground="#64748B", font=("Helvetica", 9)).pack(anchor="w", pady=(0, 12))
+
+        lbl_frame = ttk.LabelFrame(pad, text=" Parámetros de Conexión de Cámara ", padding=12)
+        lbl_frame.pack(fill="x", pady=5)
+
+        # IP + Escanear
+        ttk.Label(lbl_frame, text="Dirección IP (*):").grid(row=0, column=0, sticky="w", pady=6)
+        self.ent_ip = ttk.Entry(lbl_frame, width=20)
+        self.ent_ip.grid(row=0, column=1, sticky="w", padx=5, pady=6)
+        if default_ip:
+            self.ent_ip.insert(0, default_ip)
+
+        self.btn_scan = ttk.Button(lbl_frame, text="🔍 Detectar en Red", command=self._escanear_red)
+        self.btn_scan.grid(row=0, column=2, padx=5, pady=6)
+
+        # Usuario de la cámara (Tapo)
+        ttk.Label(lbl_frame, text="Usuario Cámara (*):").grid(row=1, column=0, sticky="w", pady=6)
+        self.ent_user = ttk.Entry(lbl_frame, width=20)
+        self.ent_user.grid(row=1, column=1, sticky="w", padx=5, pady=6)
+        self.ent_user.insert(0, default_user or "ITSX-2026")
+
+        # Contraseña de la cámara (Tapo)
+        ttk.Label(lbl_frame, text="Contraseña Cámara (*):").grid(row=2, column=0, sticky="w", pady=6)
+        self.ent_pass = ttk.Entry(lbl_frame, width=20, show="*")
+        self.ent_pass.grid(row=2, column=1, sticky="w", padx=5, pady=6)
+        self.ent_pass.insert(0, default_pass or "Hola12345")
+
+        # Ruta del Stream
+        ttk.Label(lbl_frame, text="Ruta Stream:").grid(row=3, column=0, sticky="w", pady=6)
+        self.cb_stream = ttk.Combobox(lbl_frame, values=["/stream1", "/stream2"], width=18, state="readonly")
+        self.cb_stream.current(0)
+        self.cb_stream.grid(row=3, column=1, sticky="w", padx=5, pady=6)
+
+        self.lbl_scan_status = ttk.Label(lbl_frame, text="Use 'Detectar en Red' si cambió de Wi-Fi o ingrese la IP directamente.", font=("Helvetica", 9), foreground="#2563EB", wraplength=440)
+        self.lbl_scan_status.grid(row=4, column=0, columnspan=3, sticky="w", pady=(8, 0))
+
+        btn_box = ttk.Frame(pad)
+        btn_box.pack(fill="x", pady=(20, 0))
+
+        ttk.Button(btn_box, text="Cancelar", command=self.destroy).pack(side="right", padx=5)
+        ttk.Button(btn_box, text="Reconectar y Guardar", command=self._aplicar_reconexion).pack(side="right", padx=5)
+
+    def _escanear_red(self):
+        self.lbl_scan_status.config(text="Escaneando subred local buscando cámaras RTSP (puerto 554)...", foreground="#D97706")
+        self.btn_scan.config(state="disabled")
+
+        def _hilo():
+            from src.utils.camera_scanner import escanear_red_camaras
+            ips = escanear_red_camaras()
+            self.after(0, lambda: self._fin_escaneo(ips))
+
+        threading.Thread(target=_hilo, daemon=True).start()
+
+    def _fin_escaneo(self, ips: list):
+        self.btn_scan.config(state="normal")
+        if ips:
+            self.ent_ip.delete(0, tk.END)
+            self.ent_ip.insert(0, ips[0])
+            self.lbl_scan_status.config(text=f"✓ Cámara(s) encontrada(s): {', '.join(ips)}", foreground="#059669")
+        else:
+            self.lbl_scan_status.config(text="⚠️ No se encontraron cámaras con puerto 554 en esta red local.", foreground="#DC2626")
+
+    def _aplicar_reconexion(self):
+        nueva_ip = self.ent_ip.get().strip()
+        usuario = self.ent_user.get().strip()
+        password = self.ent_pass.get().strip()
+        ruta = self.cb_stream.get().strip() or "/stream1"
+
+        if not nueva_ip:
+            messagebox.showwarning("Atención", "Ingrese una dirección IP válida o use la detección automática.", parent=self)
+            return
+
+        self.on_reconnect_callback(nueva_ip, usuario, password, ruta)
+        self.destroy()
+
+
+class RegistroIncidenteDialog(tk.Toplevel):
+    """
+    Formulario Modal para el Registro de Incidentes y Protocolo de Acceso Manual (Sprint 4).
+    Permite auditar accesos ante fallas biométricas o de cámara.
+    """
+    def __init__(self, parent, usuario_activo: str, db: Database, on_success_callback=None):
+        super().__init__(parent)
+        self.title("ITSX - Protocolo de Acceso Manual y Registro de Incidentes")
+        self.geometry("540x600")
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+
+        self.usuario_activo = usuario_activo
+        self.db = db
+        self.on_success_callback = on_success_callback
+
+        pad = ttk.Frame(self, padding=20)
+        pad.pack(fill="both", expand=True)
+
+        ttk.Label(pad, text="🚨 Registro de Incidencia / Acceso Manual", font=("Helvetica", 13, "bold"), foreground="#DC2626").pack(anchor="w", pady=(0, 4))
+        fecha_str = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+        ttk.Label(pad, text=f"Operador en turno: {usuario_activo} | Fecha/Hora: {fecha_str}", font=("Helvetica", 9), foreground="#64748B").pack(anchor="w", pady=(0, 15))
+
+        f_form = ttk.Frame(pad)
+        f_form.pack(fill="x", pady=5)
+
+        # 1. Matrícula / Identificación
+        ttk.Label(f_form, text="Matrícula / ID (*):").grid(row=0, column=0, sticky="w", pady=6)
+        self.ent_id = ttk.Entry(f_form, width=20)
+        self.ent_id.grid(row=0, column=1, sticky="w", padx=5, pady=6)
+
+        btn_autofill = ttk.Button(f_form, text="🔍 Buscar Alumno", command=self._autofill_escolar)
+        btn_autofill.grid(row=0, column=2, sticky="w", padx=5, pady=6)
+
+        # 2. Nombre Completo
+        ttk.Label(f_form, text="Nombre Completo (*):").grid(row=1, column=0, sticky="w", pady=6)
+        self.ent_nombre = ttk.Entry(f_form, width=35)
+        self.ent_nombre.grid(row=1, column=1, columnspan=2, sticky="w", padx=5, pady=6)
+
+        # 3. Tipo de Persona
+        ttk.Label(f_form, text="Tipo de Persona (*):").grid(row=2, column=0, sticky="w", pady=6)
+        self.cb_tipo = ttk.Combobox(f_form, values=["Estudiante", "Docente / Administrativo", "Proveedor / Entregas", "Visitante / Padre de Familia"], state="readonly", width=33)
+        self.cb_tipo.current(0)
+        self.cb_tipo.grid(row=2, column=1, columnspan=2, sticky="w", padx=5, pady=6)
+
+        # 4. Motivo del Incidente
+        ttk.Label(f_form, text="Causa / Incidente (*):").grid(row=3, column=0, sticky="w", pady=6)
+        self.cb_motivo = ttk.Combobox(f_form, values=[
+            "Cámara sin señal / Falla de red RTSP",
+            "Rostro no reconocido (Falso Rechazo)",
+            "Falla de detección de vida (Liveness / Parpadeo)",
+            "Alumno sin registro biométrico previo",
+            "Uso de accesorios médicos / oclusión facial",
+            "Emergencia institucional / Evacuación"
+        ], state="readonly", width=33)
+        self.cb_motivo.current(0)
+        self.cb_motivo.grid(row=3, column=1, columnspan=2, sticky="w", padx=5, pady=6)
+
+        # 5. Acción Tomada
+        ttk.Label(f_form, text="Acción Tomada (*):").grid(row=4, column=0, sticky="w", pady=6)
+        self.cb_accion = ttk.Combobox(f_form, values=[
+            "Acceso Concedido (Cotejo con credencial física ITSX)",
+            "Acceso Concedido (Identificación oficial INE/Pasaporte)",
+            "Acceso Denegado (Sin acreditación de identidad)",
+            "Canalizado a Control Escolar / Coordinación"
+        ], state="readonly", width=33)
+        self.cb_accion.current(0)
+        self.cb_accion.grid(row=4, column=1, columnspan=2, sticky="w", padx=5, pady=6)
+
+        # 6. Observaciones
+        ttk.Label(pad, text="Observaciones adicionales (Opcional):").pack(anchor="w", pady=(10, 4))
+        self.txt_obs = tk.Text(pad, height=3, width=50, font=("Helvetica", 9))
+        self.txt_obs.pack(fill="x", pady=(0, 15))
+
+        # Botones
+        b_box = ttk.Frame(pad)
+        b_box.pack(fill="x")
+        ttk.Button(b_box, text="Cancelar", command=self.destroy).pack(side="right", padx=5)
+        ttk.Button(b_box, text="Guardar Registro", command=self._guardar).pack(side="right", padx=5)
+
+    def _autofill_escolar(self):
+        mat = self.ent_id.get().strip().upper()
+        if not mat:
+            return
+        from src.db.school_db_sim import buscar_en_base_escolar
+        datos = buscar_en_base_escolar(mat)
+        if datos:
+            self.ent_nombre.delete(0, tk.END)
+            self.ent_nombre.insert(0, datos.get("nombre", ""))
+            self.cb_tipo.current(0)
+        else:
+            messagebox.showinfo("Búsqueda", "Matrícula no encontrada en la base escolar local. Capture el nombre manualmente.", parent=self)
+
+    def _guardar(self):
+        mat = self.ent_id.get().strip().upper()
+        nom = self.ent_nombre.get().strip()
+        motivo = self.cb_motivo.get()
+        accion = self.cb_accion.get()
+        tipo = self.cb_tipo.get()
+        obs = self.txt_obs.get("1.0", tk.END).strip()
+
+        if not mat or not nom:
+            messagebox.showwarning("Campos Requeridos", "Debe capturar la matrícula/identificación y el nombre completo.", parent=self)
+            return
+
+        ok = self.db.guardar_incidente_manual(
+            usuario_operador=self.usuario_activo,
+            tipo_persona=tipo,
+            matricula_id=mat,
+            nombre_completo=nom,
+            motivo_incidente=motivo,
+            accion_tomada=accion,
+            observaciones=obs
+        )
+        if ok:
+            messagebox.showinfo("Éxito", "Acceso manual e incidencia registrados satisfactoriamente en la base de datos.", parent=self)
+            if self.on_success_callback:
+                self.on_success_callback()
+            self.destroy()
+        else:
+            messagebox.showerror("Error", "No se pudo guardar el registro de incidente en la base de datos.", parent=self)
+
 
 
 
