@@ -24,7 +24,7 @@ import secrets
 import hashlib
 
 import config
-from src.db.models import Estudiante, RegistroAcceso, Usuario, CamaraConfig, RegistroAuditoria
+from src.db.models import Estudiante, RegistroAcceso, Usuario, CamaraConfig, RegistroAuditoria, RegistroIncidente
 from src.utils.security import (
     hash_password,
     verify_password,
@@ -251,6 +251,23 @@ class Database:
                     observaciones TEXT
                 )
             """)
+            # 7. Tabla de Incidentes y Accesos Manuales (Sprint 4 - U4P1)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS registro_incidentes_manuales (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    fecha_hora TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    usuario_operador TEXT NOT NULL,
+                    tipo_persona TEXT NOT NULL,
+                    matricula_id TEXT NOT NULL,
+                    nombre_completo TEXT NOT NULL,
+                    carrera_depto TEXT,
+                    motivo_incidente TEXT NOT NULL,
+                    accion_tomada TEXT NOT NULL,
+                    observaciones TEXT
+                )
+            """)
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_incidentes_fecha ON registro_incidentes_manuales (fecha_hora)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_incidentes_matricula ON registro_incidentes_manuales (matricula_id)")
             conn.commit()
 
     def _init_postgres(self):
@@ -334,6 +351,20 @@ class Database:
                         consentimiento_otorgado INTEGER NOT NULL,
                         fecha_firma TIMESTAMPTZ DEFAULT NOW(),
                         ip_terminal VARCHAR(50) DEFAULT 'LOCAL-STATION-01',
+                        observaciones TEXT
+                    );
+                """)
+                cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS registro_incidentes_manuales (
+                        id SERIAL PRIMARY KEY,
+                        fecha_hora TIMESTAMPTZ DEFAULT NOW(),
+                        usuario_operador VARCHAR(80) NOT NULL,
+                        tipo_persona VARCHAR(50) NOT NULL,
+                        matricula_id VARCHAR(50) NOT NULL,
+                        nombre_completo VARCHAR(150) NOT NULL,
+                        carrera_depto VARCHAR(150),
+                        motivo_incidente VARCHAR(200) NOT NULL,
+                        accion_tomada VARCHAR(200) NOT NULL,
                         observaciones TEXT
                     );
                 """)
@@ -1297,15 +1328,104 @@ class Database:
                     ))
         return logs
 
+    def guardar_incidente_manual(
+        self,
+        usuario_operador: str,
+        tipo_persona: str,
+        matricula_id: str,
+        nombre_completo: str,
+        motivo_incidente: str,
+        accion_tomada: str,
+        carrera_depto: str = "",
+        observaciones: str = ""
+    ) -> bool:
+        """
+        Registra un acceso manual o incidente técnico/biométrico en la base de datos (Sprint 4).
+        """
+        try:
+            if self.engine == "postgres":
+                with self._get_postgres_connection() as conn:
+                    with conn.cursor() as cursor:
+                        cursor.execute("""
+                            INSERT INTO registro_incidentes_manuales
+                            (usuario_operador, tipo_persona, matricula_id, nombre_completo, carrera_depto, motivo_incidente, accion_tomada, observaciones)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s);
+                        """, (usuario_operador, tipo_persona, matricula_id, nombre_completo, carrera_depto, motivo_incidente, accion_tomada, observaciones))
+                        conn.commit()
+            else:
+                with self._get_sqlite_connection() as conn:
+                    cursor = conn.cursor()
+                    cursor.execute("""
+                        INSERT INTO registro_incidentes_manuales
+                        (usuario_operador, tipo_persona, matricula_id, nombre_completo, carrera_depto, motivo_incidente, accion_tomada, observaciones)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (usuario_operador, tipo_persona, matricula_id, nombre_completo, carrera_depto, motivo_incidente, accion_tomada, observaciones))
+                    conn.commit()
+            self.log_auditoria(
+                usuario=usuario_operador,
+                operacion="ACCESO_MANUAL_INCIDENTE",
+                entidad="ACCESO_MANUAL",
+                detalles=f"Matrícula: {matricula_id} | Motivo: {motivo_incidente} | Acción: {accion_tomada}",
+                resultado="REGISTRADO"
+            )
+            return True
+        except Exception as e:
+            print(f"[-] Error al guardar registro de incidente: {e}")
+            return False
+
+    def obtener_incidentes_manuales(self, limit: int = 100) -> List[RegistroIncidente]:
+        """Recupera los incidentes y accesos manuales registrados."""
+        incidentes = []
+        try:
+            if self.engine == "postgres":
+                with self._get_postgres_connection() as conn:
+                    with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cursor:
+                        cursor.execute("""
+                            SELECT id, fecha_hora, usuario_operador, tipo_persona, matricula_id,
+                                   nombre_completo, carrera_depto, motivo_incidente, accion_tomada, observaciones
+                            FROM registro_incidentes_manuales
+                            ORDER BY id DESC LIMIT %s;
+                        """, (limit,))
+                        for row in cursor.fetchall():
+                            incidentes.append(RegistroIncidente(
+                                id=row["id"], fecha_hora=str(row["fecha_hora"]),
+                                usuario_operador=row["usuario_operador"], tipo_persona=row["tipo_persona"],
+                                matricula_id=row["matricula_id"], nombre_completo=row["nombre_completo"],
+                                carrera_depto=row["carrera_depto"], motivo_incidente=row["motivo_incidente"],
+                                accion_tomada=row["accion_tomada"], observaciones=row["observaciones"]
+                            ))
+            else:
+                with self._get_sqlite_connection() as conn:
+                    cursor = conn.cursor()
+                    cursor.execute("""
+                        SELECT id, fecha_hora, usuario_operador, tipo_persona, matricula_id,
+                               nombre_completo, carrera_depto, motivo_incidente, accion_tomada, observaciones
+                        FROM registro_incidentes_manuales
+                        ORDER BY id DESC LIMIT ?
+                    """, (limit,))
+                    for row in cursor.fetchall():
+                        incidentes.append(RegistroIncidente(
+                            id=row[0], fecha_hora=str(row[1]),
+                            usuario_operador=row[2], tipo_persona=row[3],
+                            matricula_id=row[4], nombre_completo=row[5],
+                            carrera_depto=row[6], motivo_incidente=row[7],
+                            accion_tomada=row[8], observaciones=row[9]
+                        ))
+        except Exception as e:
+            print(f"[-] Error al consultar incidentes manuales: {e}")
+        return incidentes
+
     # -------------------------------------------------------------------------
     # OPERACIONES PROTEGIDAS SOBRE REGISTROS BIOMÉTRICOS (ESTUDIANTES)
     # -------------------------------------------------------------------------
     @staticmethod
     def serialize_vector(vector: np.ndarray) -> bytes:
-        """Convierte el arreglo NumPy de 128 flotantes en bytes exactos (1024 bytes)."""
+        """Serializa un embedding antiguo o de hasta cinco capturas con versión."""
         vec = np.asarray(vector, dtype=np.float64)
+        if vec.ndim == 2 and 1 <= vec.shape[0] <= 5 and vec.shape[1] == 128:
+            return b"EMB5" + bytes([vec.shape[0]]) + b"".join(v.astype("<f8").tobytes() for v in vec)
         if vec.shape != (128,):
-            raise ValueError(f"Vector debe ser 128-D, forma actual: {vec.shape}")
+            raise ValueError(f"Se requiere vector 128-D o matriz de hasta 5 capturas: {vec.shape}")
         return vec.tobytes()
 
     @staticmethod
@@ -1314,6 +1434,12 @@ class Database:
         if isinstance(data, memoryview):
             data = data.tobytes()
         data = decrypt_vector_bytes(data)
+        if data.startswith(b"EMB5"):
+            count = data[4]
+            if count < 1 or count > 5 or len(data) != 5 + count * 128 * 8:
+                raise ValueError("Paquete de embeddings dañado.")
+            vectors = np.frombuffer(data, dtype="<f8", offset=5, count=count * 128).reshape(count, 128).copy()
+            return vectors[0] if count == 1 else vectors
         vec = np.frombuffer(data, dtype=np.float64)
         if vec.shape != (128,):
             raise ValueError(f"Formato inválido al deserializar vector: esperado (128,), obtenido {vec.shape}")
@@ -1324,6 +1450,13 @@ class Database:
         Guarda un estudiante junto a su template biométrico (cifrado en reposo según LFPDPPP).
         Si la matrícula ya existe lanza ValueError (no sobreescribe datos silenciosamente).
         """
+        embedding = np.asarray(embedding, dtype=np.float64)
+        if embedding.shape == (128,):
+            vectors = [embedding]
+        elif embedding.ndim == 2 and 1 <= embedding.shape[0] <= 5 and embedding.shape[1] == 128:
+            vectors = list(embedding)
+        else:
+            raise ValueError("Se requiere un embedding de 128 valores o entre 1 y 5 capturas de 128 valores.")
         raw_bytes = self.serialize_vector(embedding)
         vector_bytes = encrypt_vector_bytes(raw_bytes) if getattr(config, "ENCRYPT_BIOMETRICS", True) else raw_bytes
 
@@ -1335,7 +1468,7 @@ class Database:
         # Verificar duplicado biométrico previo
         activos = self.get_all_active_estudiantes()
         for e in activos:
-            dist = float(np.linalg.norm(e.embedding - embedding))
+            dist = min(float(np.linalg.norm(known - candidate)) for known in (e.embeddings or [e.embedding]) for candidate in vectors)
             if dist <= config.FACE_DISTANCE_THRESHOLD:
                 raise ValueError(
                     f"Similitud biométrica detectada ({dist:.3f} <= {config.FACE_DISTANCE_THRESHOLD}). "
@@ -1358,7 +1491,7 @@ class Database:
                             matricula=matricula,
                             nombre=nombre,
                             carrera=carrera,
-                            embedding=embedding,
+                            embedding=vectors[0], embeddings=vectors,
                             activo=True,
                             created_at=str(res[1])
                         )
@@ -1546,7 +1679,8 @@ class Database:
                         matricula=row["matricula"],
                         nombre=row["nombre"],
                         carrera=row["carrera"],
-                        embedding=self.deserialize_vector(bytes(row["embedding_vector"])),
+                        embedding=(lambda x: x[0] if x.ndim == 2 else x)(self.deserialize_vector(bytes(row["embedding_vector"]))),
+                        embeddings=(lambda x: list(x) if x.ndim == 2 else [x])(self.deserialize_vector(bytes(row["embedding_vector"]))),
                         activo=bool(row["activo"]),
                         created_at=str(row["created_at"])
                     )
@@ -1565,7 +1699,8 @@ class Database:
                     matricula=row["matricula"],
                     nombre=row["nombre"],
                     carrera=row["carrera"],
-                    embedding=self.deserialize_vector(row["embedding_vector"]),
+                    embedding=(lambda x: x[0] if x.ndim == 2 else x)(self.deserialize_vector(row["embedding_vector"])),
+                    embeddings=(lambda x: list(x) if x.ndim == 2 else [x])(self.deserialize_vector(row["embedding_vector"])),
                     activo=bool(row["activo"]),
                     created_at=str(row["created_at"])
                 )
@@ -1586,7 +1721,8 @@ class Database:
                                 matricula=row["matricula"],
                                 nombre=row["nombre"],
                                 carrera=row["carrera"],
-                                embedding=self.deserialize_vector(bytes(row["embedding_vector"])),
+                                embedding=(lambda x: x[0] if x.ndim == 2 else x)(self.deserialize_vector(bytes(row["embedding_vector"]))),
+                                embeddings=(lambda x: list(x) if x.ndim == 2 else [x])(self.deserialize_vector(bytes(row["embedding_vector"]))),
                                 activo=True,
                                 created_at=str(row["created_at"])
                             )
@@ -1604,7 +1740,8 @@ class Database:
                             matricula=row["matricula"],
                             nombre=row["nombre"],
                             carrera=row["carrera"],
-                            embedding=self.deserialize_vector(row["embedding_vector"]),
+                            embedding=(lambda x: x[0] if x.ndim == 2 else x)(self.deserialize_vector(row["embedding_vector"])),
+                            embeddings=(lambda x: list(x) if x.ndim == 2 else [x])(self.deserialize_vector(row["embedding_vector"])),
                             activo=True,
                             created_at=str(row["created_at"])
                         )

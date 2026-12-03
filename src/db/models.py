@@ -23,6 +23,7 @@ class Estudiante:
     embedding: np.ndarray  # Arreglo NumPy unidimensional de 128 floats
     activo: bool = True
     created_at: Optional[str] = None
+    embeddings: Optional[list] = None  # Capturas adicionales de la misma identidad
 
     def __post_init__(self):
         if not isinstance(self.embedding, np.ndarray):
@@ -31,6 +32,14 @@ class Estudiante:
             raise ValueError(
                 f"El embedding debe tener exactamente 128 dimensiones, recibido: {self.embedding.shape}"
             )
+        if self.embeddings is None:
+            self.embeddings = [self.embedding]
+        else:
+            self.embeddings = [np.asarray(v, dtype=np.float64) for v in self.embeddings]
+            if not self.embeddings:
+                self.embeddings = [self.embedding]
+            if any(v.shape != (128,) for v in self.embeddings):
+                raise ValueError("Cada embedding debe tener exactamente 128 dimensiones.")
 
 
 @dataclass
@@ -111,4 +120,22 @@ class RegistroAuditoria:
     detalles: str       # Registro de cambios sin almacenar contraseñas
     resultado: str      # 'EXITO', 'FALLIDO_AUTENTICACION', 'CANCELADO', 'ERROR'
     timestamp: Optional[str] = None
+
+
+@dataclass
+class RegistroIncidente:
+    """
+    Entidad de Registro de Incidentes y Protocolo de Acceso Manual.
+    Permite auditar accesos cuando la biometría o el stream de red presentan contingencias.
+    """
+    id: Optional[int]
+    fecha_hora: str
+    usuario_operador: str
+    tipo_persona: str
+    matricula_id: str
+    nombre_completo: str
+    motivo_incidente: str
+    accion_tomada: str
+    carrera_depto: Optional[str] = None
+    observaciones: Optional[str] = None
 
