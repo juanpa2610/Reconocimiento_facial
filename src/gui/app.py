@@ -203,6 +203,7 @@ class GuardApp:
         self._liveness_by_person = {}
         self._liveness_face_key = None
         self._liveness_started_at = None
+        self._liveness_pending = False
         self._liveness_variation = {}
         self._cache_landmarks = []       # landmarks del rostro en la pestaña de registro
         self._cache_n_rostros_reg = 0
@@ -211,6 +212,8 @@ class GuardApp:
         # Auditoría y contadores del día
         self.db_cooldown: Dict[str, float] = {}
         self._persona_desconocida_detectada = False
+        self._desconocido_detectado_desde = None
+        self.UNKNOWN_ALERT_CONFIRMATION_SECONDS = 1.0
         self.conteo_autorizados = 0
         self.conteo_denegados = 0
 
@@ -1621,6 +1624,9 @@ class GuardApp:
 
     def _procesar_cuadro_acceso(self, frame):
         ahora = time.time()
+        if (self._liveness_pending and self._liveness_started_at is not None
+                and ahora - self._liveness_started_at >= config.LIVENESS_TIMEOUT_SECONDS):
+            self._liveness_pending = False
 
         # Enviar un cuadro nuevo solo si no hay otro esperando al hilo de visión.
         if (self._frame_counter % config.PROCESS_EVERY_N_FRAMES == 0
@@ -1668,6 +1674,7 @@ class GuardApp:
                                 if old: old.reset()
                             self._liveness_face_key = key
                             self._liveness_started_at = ahora
+                            self._liveness_pending = True
                             self._liveness_by_person.setdefault(key, BlinkLivenessDetector()).reset()
                             self._liveness_variation[key] = []
                         detector = self._liveness_by_person[key]
@@ -1687,7 +1694,10 @@ class GuardApp:
                                 del hist[:-3]
                                 if len(hist) >= 3 and max(float(np.mean(np.abs(hist[i] - hist[i-1]))) for i in (1,2)) < config.LIVENESS_MICROVARIATION_THRESHOLD:
                                     live_ok = False
+                        if live_ok:
+                            self._liveness_pending = False
                         if not live_ok and ahora - self._liveness_started_at >= config.LIVENESS_TIMEOUT_SECONDS:
+                            self._liveness_pending = False
                             self.access_card_state = {"status":"DENEGADO", "name":est.nombre, "matricula":est.matricula, "carrera":"Posible suplantación (foto/pantalla)", "distancia":match.distancia, "confianza":match.confianza_pct, "timer":ahora, "tiempo_acceso":t_acceso, "condicion_luz":condicion_luz}
                             self._activar_torreta_virtual("ALERTA: POSIBLE SUPLANTACIÓN")
                             if ahora - self.db_cooldown.get("LIVENESS:"+key, 0.0) >= config.ACCESS_LOG_COOLDOWN_SECONDS:
@@ -1759,12 +1769,20 @@ class GuardApp:
             for d in self._cache_acceso
         )
 
-        if hay_desconocido and not self._persona_desconocida_detectada:
-            self._reproducir_alarma_intruso()
+        if hay_desconocido and not self._liveness_pending:
+            if self._desconocido_detectado_desde is None:
+                self._desconocido_detectado_desde = ahora
+            if (ahora - self._desconocido_detectado_desde >= self.UNKNOWN_ALERT_CONFIRMATION_SECONDS
+                    and not self._persona_desconocida_detectada):
+                self._reproducir_alarma_intruso()
+                self._persona_desconocida_detectada = True
+        else:
+            # Un desconocido transitorio durante el parpadeo no activa la alarma.
+            self._desconocido_detectado_desde = None
+            self._persona_desconocida_detectada = False
 
-        self._persona_desconocida_detectada = hay_desconocido
-
-        if not any(d.get("auth") or d.get("liveness") for d in self._cache_acceso):
+        if (not any(d.get("auth") or d.get("liveness") for d in self._cache_acceso)
+                and not self._liveness_pending):
             if self._liveness_face_key:
                 det = self._liveness_by_person.get(self._liveness_face_key)
                 if det: det.reset()
